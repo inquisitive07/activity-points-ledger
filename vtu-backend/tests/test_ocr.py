@@ -370,7 +370,9 @@ def test_rows_from_lines_split_cells_merged_lines_serials_and_footers():
     ex = rows_from_lines(lines, pages=2)
     assert ex.pages_processed == 2 and ex.title_text == "RoboWars 2026 - Robotics Club"
     assert ex.metadata["header"] == "Sl. USN NAME POINTS"
-    assert ex.metadata["unparsed_lines"] == [{"page_number": 1, "text": "Signed: Dean of Student Affairs"}]
+    assert [(u["page_number"], u["text"]) for u in ex.metadata["unparsed_lines"]] == [
+        (1, "Signed: Dean of Student Affairs")]
+    assert "not a participant row" in ex.metadata["unparsed_lines"][0]["reason"]
     first, second, third = ex.rows
     assert (first.usn, first.name, first.points, first.confidence, first.row_number) == \
         ("1RV22CS001", "Aarav Sharma", "10", 0.8, 1)
@@ -1407,3 +1409,44 @@ def test_a_failure_after_being_marked_failed_keeps_the_recovery_message(api, as_
     b = batch(api, as_, bid)
     assert b["status"] == "FAILED" and "No records were created" in b["error_message"]
     assert audits(db, "OCR_BATCH_FAILED", bid) == []                     # the late failure changed nothing
+
+
+# --- the real RVCE column order through the whole pipeline ---------------------------------------------------------
+
+class LinesExtractor(Extractor):
+    """Not a fake parser: positioned text lines go through the real table reconstruction (app/ocr/table.py)."""
+    name = "lines"
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def extract(self, data, mime_type):
+        ex = rows_from_lines(self.lines, 1)
+        ex.title_text = ex.title_text or ""
+        return ex
+
+
+def test_rvce_sl_no_name_usn_points_layout_is_matched_and_validated(api, as_, db, fake):
+    from test_ocr_table import RVCE, cell, header, rvce_rows
+    lines = [cell(CLOUD_TITLE, 60, 60, w=700)] + header(RVCE) + rvce_rows([
+        (1, "Neha Patil", NEHA, "10"), (2, "Ishita Rao", ISHITA, "10"), (3, "Karthik Bhat", KARTHIK, "7.5"),
+        (4, "Sanjay K", "1RV22CS999", "10"),          # well-formed but not a registered student
+        (5, "Aarav Sharma", "IRV22CS001", "10")])     # 'I' read for '1': never corrected, never matched
+    lines += [cell("27/10/25", 700, 500), cell("2a.34", 880, 540)]           # date and signature number: no records
+    from app.main import app
+    app.dependency_overrides[get_extractor] = lambda: LinesExtractor(lines)
+    before = official_state(db)
+    b, recs = run(api, as_, db)
+    assert b["status"] == "REVIEW" and (b["records_detected"], b["valid_records"], b["exception_count"]) == (5, 3, 2)
+    assert b["extracted_metadata"]["column_order"] == ["serial", "name", "usn", "points"]
+    assert [x["text"] for x in b["extracted_metadata"]["unparsed_lines"]] == ["27/10/25", "2a.34"]
+    for usn, name in ((NEHA, "Neha Patil"), (ISHITA, "Ishita Rao"), (KARTHIK, "Karthik Bhat")):
+        rec = by_usn(recs, usn)
+        assert rec["validation_status"] == "VALID" and rec["matched_student_usn"] == usn
+        assert rec["extracted_name"] == name and rec["validation_message"] is None
+    assert Decimal(by_usn(recs, KARTHIK)["extracted_points"]) == Decimal("7.50")
+    assert "Unknown USN: 1RV22CS999" in by_usn(recs, "1RV22CS999")["validation_message"]
+    misread = by_usn(recs, "IRV22CS001")
+    assert misread["matched_student_usn"] is None and "Invalid USN format" in misread["validation_message"]
+    assert misread["raw_extraction"]["columns"]["usn"] == "IRV22CS001" and misread["raw_extraction"]["method"] == "geometry"
+    assert official_state(db) == before                                      # parsing and validation award nothing

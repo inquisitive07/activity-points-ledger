@@ -126,3 +126,9 @@ def pytest_sessionfinish(session, exitstatus):
     """Remove the temporary storage folder, and only that folder."""
     if STORAGE_DIR.parent == Path(tempfile.gettempdir()) and STORAGE_DIR.name.startswith("vtu-test-storage-"):
         shutil.rmtree(STORAGE_DIR, ignore_errors=True)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "ocr_engine: runs the real PaddleOCR engine on generated documents (slow; "
+                                       "skipped when PaddleOCR or its models are unavailable). "
+                                       "Deselect with -m 'not ocr_engine'.")
