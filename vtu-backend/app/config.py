@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     # A QUEUED or PROCESSING OCR batch with no result after this many minutes may be marked FAILED by the Dean
     # (POST /ocr/batches/{id}/mark-failed), for example after the API process was restarted mid-run.
     ocr_stale_minutes: int = 30
+    # Page preprocessing in front of PaddleOCR (rotation, skew, contrast, noise; app/ocr/preprocess.py). OCR_PREPROCESS=false
+    # reads documents exactly as the engine receives them. OCR_DEBUG_DIR, when set, keeps every page as decoded and as
+    # processed there (PNG, owner-only directory) for inspection. Those images are student data: leave it unset in production.
+    ocr_preprocess: bool = True
+    ocr_debug_dir: str = ""
 
     @field_validator("cors_origins")
     @classmethod
