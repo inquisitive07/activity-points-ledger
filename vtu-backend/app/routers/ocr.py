@@ -11,9 +11,9 @@ from app.models import Document, Event, OcrBatch, OcrBatchStatus, OcrRecord, Rol
     ValidationStatus
 from app.ocr import Extractor, get_extractor, get_ocr_session_factory
 from app.ocr.pipeline import process_batch
-from app.ocr.validation import issue_codes
+from app.ocr.validation import batch_warnings, issue_codes, unacknowledged_warnings
 from app.permissions import not_found, require_roles
-from app.schemas import (OcrBatchIn, OcrBatchOut, OcrCommitOut, OcrConfirmValidOut, OcrRecordOut, OcrRecordPatch,
+from app.schemas import (OcrAcknowledgeIn, OcrBatchIn, OcrBatchOut, OcrCommitOut, OcrConfirmValidOut, OcrRecordOut, OcrRecordPatch,
                          OcrReviewIn)
 from app.services import ocr as svc
 from app.storage import Storage, get_storage
@@ -39,11 +39,17 @@ def _batch_out(db: Session, row) -> OcrBatchOut:
                                      OcrRecord.validation_status == ValidationStatus.EXCEPTION)):
         for code in issue_codes(message):
             issues[code] = issues.get(code, 0) + 1
-    fields = {f: getattr(batch, f) for f in OcrBatchOut.model_fields
-              if f not in ("file_name", "event_id", "event_name", "record_counts", "issue_counts")}
+    derived = ("file_name", "event_id", "event_name", "record_counts", "issue_counts", "batch_warnings",
+               "event_acknowledgment", "event_acknowledgment_required")
+    fields = {f: getattr(batch, f) for f in OcrBatchOut.model_fields if f not in derived}
+    meta = batch.extracted_metadata
     return OcrBatchOut(**fields, file_name=file_name, event_id=event_id, event_name=event_name,
                        record_counts={s.value: counts.get(s.value, 0) for s in ValidationStatus},
-                       issue_counts=dict(sorted(issues.items())))
+                       issue_counts=dict(sorted(issues.items())),
+                       batch_warnings=batch_warnings(meta),
+                       event_acknowledgment=(meta or {}).get("event_acknowledgment"),
+                       event_acknowledgment_required=batch.status == OcrBatchStatus.REVIEW
+                       and bool(unacknowledged_warnings(meta, event_id)))
 
 
 def _load_batch(db: Session, batch_id: int) -> OcrBatchOut:
@@ -132,6 +138,18 @@ def mark_failed(batch_id: int, request: Request, user: UserAccount = Depends(dea
     and can then be retried (POST /ocr/batches/{id}/retry). Nothing is reprocessed automatically."""
     with write_transaction(db):
         svc.mark_failed(db, user, batch_id, request)
+    return _load_batch(db, batch_id)
+
+
+@router.post("/batches/{batch_id}/acknowledge-event-mismatch", response_model=OcrBatchOut)
+def acknowledge_event_mismatch(batch_id: int, body: OcrAcknowledgeIn, request: Request,
+                               user: UserAccount = Depends(dean), db: Session = Depends(get_db)):
+    """Acknowledge the batch-level event/club warning, with a reason (stored on the batch and audited). Required
+    before any record is confirmed or the batch is committed. It validates nothing: every record keeps its own
+    problems, and the confirm and commit checks are unchanged. 409 if there is nothing to acknowledge, it was
+    already acknowledged, or the list is not tagged to an event (which can never be acknowledged)."""
+    with write_transaction(db):
+        svc.acknowledge_event_warning(db, user, batch_id, body.reason, request)
     return _load_batch(db, batch_id)
 
 

@@ -229,12 +229,53 @@ function Failed({ batch, onRetried }) {
   );
 }
 
-/** Event/club check against the document text (extracted_metadata.event_check) and batch-wide problems. */
-function EventCheck({ batch }) {
+const MIN_REASON_CHARS = 15, MIN_REASON_WORDS = 3;
+/** Mirrors the backend's rule (validation.reason_problem); the server is the authority. */
+const reasonProblem = (text) => {
+  const t = text.trim().replace(/\s+/g, ' ');
+  const words = new Set(t.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+  return t.length < MIN_REASON_CHARS || words.size < MIN_REASON_WORDS
+    ? `Give a reason of at least ${MIN_REASON_CHARS} characters and ${MIN_REASON_WORDS} different words, saying why this signed list belongs to the tagged event.`
+    : '';
+};
+
+/**
+ * Event/club check against the document text. A mismatch is ONE warning about the whole batch (batch.batch_warnings),
+ * shown here and nowhere on the rows. While it is unacknowledged the backend refuses to confirm any record or commit
+ * the batch; acknowledging records the Dean's reason (audited) and does not change any record's own validation.
+ */
+function EventCheck({ batch, onAcknowledged }) {
+  const toast = useToast();
   const meta = batch.extracted_metadata || {};
   const check = meta.event_check;
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   if (!check) return null;
+  const warnings = batch.batch_warnings || [];
+  const ack = batch.event_acknowledgment;
+  const required = batch.event_acknowledgment_required;
+  const review = batch.status === 'REVIEW';
+  const blocked = warnings.some((w) => !w.acknowledgeable);          // untagged list: nothing can be acknowledged
   const tone = check.event_status === 'MATCHED' ? 'ok' : 'warn';
+
+  const submit = async (e) => {
+    e.preventDefault();
+    const problem = reasonProblem(reason);
+    if (problem) { setError(problem); return; }
+    setBusy(true); setError('');
+    try {
+      const out = await api.post(`/ocr/batches/${batch.ocr_batch_id}/acknowledge-event-mismatch`, { reason: reason.trim() });
+      toast('Event warning acknowledged. Records still need their own review; nothing has been awarded.');
+      setReason('');
+      onAcknowledged(out);
+    } catch (err) {
+      setError(err.message); toast(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="text-sm border border-soft/40 rounded-lg p-3 mb-3">
       <div className="flex flex-wrap gap-2 items-center">
@@ -247,7 +288,40 @@ function EventCheck({ batch }) {
       {check.suggested_events?.length > 0 && check.event_status !== 'MATCHED' && (
         <div className="text-xs mt-1">Events named in the document: {check.suggested_events.map((e) => `${e.event_name} (${e.academic_year}, #${e.event_id})`).join(', ')}</div>
       )}
-      {(meta.batch_problems || []).map((p) => <div key={p} className="text-xs text-warn mt-1">{p}</div>)}
+
+      {warnings.length > 0 && (
+        <div className={`rounded-lg p-3 mt-2 ${required || blocked ? 'bg-amber-50' : 'bg-soft/20'}`} role={required || blocked ? 'alert' : 'status'}>
+          <div className="font-semibold">Batch warning{warnings.length > 1 ? 's' : ''} · applies to the whole signed list, not to individual rows</div>
+          <ul className="list-disc pl-5 text-xs mt-1">
+            {warnings.map((w) => <li key={w.code}>{w.message}</li>)}
+          </ul>
+          {blocked && <p className="text-xs text-brandl mt-2">This list is not tagged to an event, so no record of it can be confirmed or awarded. This cannot be acknowledged.</p>}
+          {!blocked && required && review && (
+            <form onSubmit={submit} className="mt-2" noValidate>
+              <p className="text-xs mb-1">
+                Confirming records and committing this batch are blocked until you acknowledge this warning. Acknowledging does not
+                validate any row: invalid, unknown, duplicate and mismatched rows keep their own problems.
+              </p>
+              <label className="text-xs font-semibold" htmlFor={`ack-${batch.ocr_batch_id}`}>Why does this list belong to “{batch.event_name}”? *</label>
+              <textarea id={`ack-${batch.ocr_batch_id}`} className={`${INPUT} mt-1`} rows={2} maxLength={1000} value={reason} disabled={busy}
+                placeholder="For example: the title was misread by OCR; checked against the club's request letter."
+                onChange={(e) => { setReason(e.target.value); setError(''); }} />
+              <div className="flex gap-2 items-center mt-1">
+                <button type="submit" className={BTN} disabled={busy || !reason.trim()}>{busy ? 'Saving…' : 'Acknowledge warning'}</button>
+                <span className="text-xs text-mute">The reason and your name are saved in the audit log.</span>
+              </div>
+              {error && <div className="text-xs text-brandl mt-1" role="alert">{error}</div>}
+            </form>
+          )}
+        </div>
+      )}
+      {ack && (
+        <div className="bg-emerald-50 text-ok rounded-lg p-3 mt-2 text-xs" role="status">
+          <div className="font-semibold">Warning acknowledged by {ack.acknowledged_by} · {formatDateTime(ack.acknowledged_at)}</div>
+          <div className="text-ink">Reason: {ack.reason}</div>
+          {required && <div className="text-brandl mt-1">This acknowledgment no longer applies (the tagged event changed): acknowledge again.</div>}
+        </div>
+      )}
       <div className="text-xs text-mute mt-1">Nothing is created from OCR text: awards always go to the event the signed list is tagged to.</div>
     </div>
   );
@@ -340,7 +414,8 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
     }
   };
 
-  const commitBlock = !review ? null : open ? `${open} record(s) still need a decision: confirm or dismiss every record first.`
+  const ackBlock = review && batch.event_acknowledgment_required ? 'Acknowledge the event warning (with a reason) before confirming records or committing.' : null;
+  const commitBlock = !review ? null : ackBlock ? ackBlock : open ? `${open} record(s) still need a decision: confirm or dismiss every record first.`
     : !counts.CONFIRMED ? 'No record is confirmed; there is nothing to award.' : null;
 
   return (
@@ -375,7 +450,7 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
               {Object.entries(batch.issue_counts).map(([code, n]) => <Badge key={code} s={`${statusLabel(code)} · ${n}`} tone={issueTone(code)} />)}
             </div>
           )}
-          <EventCheck batch={batch} />
+          <EventCheck batch={batch} onAcknowledged={() => refreshAll()} />
         </>
       )}
 
@@ -412,7 +487,7 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
 
       {review && (
         <div className="border-t border-soft/40 mt-4 pt-3 flex flex-wrap gap-2 items-center">
-          <button type="button" className={GHOST} disabled={!!busy || !counts.VALID} onClick={confirmValid}>
+          <button type="button" className={GHOST} disabled={!!busy || !counts.VALID || !!ackBlock} title={ackBlock || undefined} onClick={confirmValid}>
             {busy === 'confirm-valid' ? 'Confirming…' : `Confirm all valid (${counts.VALID || 0})`}
           </button>
           <button type="button" className={`${BTN} inline-flex items-center gap-1`} disabled={!!busy || !!commitBlock} onClick={commit}>
@@ -558,7 +633,7 @@ function RecordTable({ batch, reloadKey, onActed }) {
                       <div className="flex flex-wrap gap-1 mt-1">
                         {isOpen ? (
                           <>
-                            <button type="button" className={BTN} disabled={acting === id} onClick={() => act(r, 'confirm', comment(id))}>Confirm</button>
+                            <button type="button" className={BTN} disabled={acting === id || batch.event_acknowledgment_required} title={batch.event_acknowledgment_required ? 'Acknowledge the batch event warning first' : undefined} onClick={() => act(r, 'confirm', comment(id))}>Confirm</button>
                             <button type="button" className={GHOST} disabled={acting === id} onClick={() => act(r, 'dismiss', comment(id))}>Dismiss</button>
                             <button type="button" className={GHOST} disabled={acting === id} onClick={() => setEdits((x) => ({ ...x, [id]: editForm(r) }))}>Edit</button>
                           </>

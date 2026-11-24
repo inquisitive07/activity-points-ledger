@@ -301,13 +301,21 @@ def test_event_and_club_mismatch_are_suggestions_only(api, as_, db, fake):
     assert (check["event_status"], check["club_status"]) == ("MISMATCH", "MISMATCH")
     assert [e["event_name"] for e in check["suggested_events"]] == [ROBOWARS]
     assert [c["club_name"] for c in check["suggested_clubs"]] == ["Robotics Club"]
-    assert all(r["validation_status"] == "EXCEPTION" for r in recs) and b["valid_records"] == 0
-    msg = recs[0]["validation_message"]
-    assert "Event mismatch: the document is tagged to 'Cloud Computing Workshop'" in msg
-    assert "Club mismatch: 'Cloud Computing Workshop' is a Coding Club event" in msg
+    # The mismatch is a batch-level warning; the participant rows are judged only on their own problems.
+    assert all(r["validation_status"] == "VALID" and r["validation_message"] is None for r in recs)
+    assert b["valid_records"] == 3 and b["exception_count"] == 0
+    warnings = {w["code"]: w["message"] for w in b["batch_warnings"]}
+    assert set(warnings) == {"EVENT_MISMATCH", "CLUB_MISMATCH"}
+    assert "Event mismatch: the document is tagged to 'Cloud Computing Workshop'" in warnings["EVENT_MISMATCH"]
+    assert "Club mismatch: 'Cloud Computing Workshop' is a Coding Club event" in warnings["CLUB_MISMATCH"]
     assert (db.scalar(select(func.count(Event.event_id))), db.scalar(select(func.count(Club.club_id)))) \
         == (events, clubs)                                                        # nothing created from OCR text
-    # The Dean is the final authority and may confirm over the mismatch.
+    # The Dean is the final authority and may confirm over the mismatch, once it has been acknowledged.
+    r = api.post(f"/ocr/records/{recs[0]['ocr_record_id']}/confirm", headers=as_(DEAN))
+    assert r.status_code == 409 and "not acknowledged" in r.json()["detail"]
+    r = api.post(f"/ocr/batches/{b['ocr_batch_id']}/acknowledge-event-mismatch", headers=as_(DEAN),
+                 json={"reason": "OCR read the title wrongly; the list is for this workshop"})
+    assert r.status_code == 200
     r = api.post(f"/ocr/records/{recs[0]['ocr_record_id']}/confirm", headers=as_(DEAN))
     assert r.status_code == 200
 
@@ -316,14 +324,17 @@ def test_event_not_found_in_document_text(api, as_, db, fake):
     fake.title = "Activity Points List"
     b, recs = run(api, as_, db)
     assert b["extracted_metadata"]["event_check"]["event_status"] == "NOT_DETECTED"
-    assert all("Unmatched event: 'Cloud Computing Workshop' was not found" in r["validation_message"] for r in recs)
+    assert [w["code"] for w in b["batch_warnings"]] == ["UNMATCHED_EVENT"]
+    assert "Unmatched event: 'Cloud Computing Workshop' was not found" in b["batch_warnings"][0]["message"]
+    assert all(r["validation_message"] is None for r in recs)
 
 
 def test_untagged_signed_list_cannot_be_confirmed(api, as_, db, fake):
     b, recs = run(api, as_, db, event=None)
     check = b["extracted_metadata"]["event_check"]
     assert check["event_status"] == "NO_EVENT_TAG" and check["suggested_events"][0]["event_name"] == CLOUD
-    assert "not tagged to an event" in recs[0]["validation_message"]
+    assert "not tagged to an event" in b["batch_warnings"][0]["message"]
+    assert b["batch_warnings"][0]["acknowledgeable"] is False
     r = api.post(f"/ocr/records/{recs[0]['ocr_record_id']}/confirm", headers=as_(DEAN))
     assert r.status_code == 422 and "not tagged to an event" in r.json()["detail"]
 

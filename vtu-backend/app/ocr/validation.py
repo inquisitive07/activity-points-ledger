@@ -122,9 +122,10 @@ def _contains(text: str, name: str) -> bool:
     return bool(words) and f" {words} " in f" {' '.join(_words(text))} "
 
 
-def check_event(db: Session, event: Event | None, title_text: str) -> tuple[dict, list[str]]:
+def check_event(db: Session, event: Event | None, title_text: str) -> tuple[dict, list[dict]]:
     """Compare the event the document is tagged to with the event/club names found in the document's title text.
-    Returns (report for extracted_metadata, problems that apply to every record). Never creates anything."""
+    Returns (report for extracted_metadata, batch-level warnings). The warnings describe the DOCUMENT, not any one
+    participant, so they are never copied onto OCR records (see batch_warnings). Never creates anything."""
     found_events = [e for e in db.scalars(select(Event).order_by(Event.event_id)) if _contains(title_text, e.event_name)]
     found_clubs = [c for c in db.scalars(select(Club).order_by(Club.club_id)) if _contains(title_text, c.club_name)]
     report = {"detected_text": title_text,
@@ -132,23 +133,25 @@ def check_event(db: Session, event: Event | None, title_text: str) -> tuple[dict
               "suggested_events": [{"event_id": e.event_id, "event_name": e.event_name,
                                     "academic_year": e.academic_year} for e in found_events],
               "suggested_clubs": [{"club_id": c.club_id, "club_name": c.club_name} for c in found_clubs]}
-    problems = []
+    warnings = []
     names = ", ".join(f"'{e.event_name}' ({e.academic_year}, id {e.event_id})" for e in found_events)
 
     if event is None:
         report["event_status"] = "NO_EVENT_TAG"
-        problems.append("Unmatched event: the signed list is not tagged to an event, so its rows cannot be awarded"
-                        + (f"; the document text names {names}" if found_events else
-                           "; no known event name was found in the document text"))
+        # Not acknowledgeable: nothing can be confirmed or committed for an untagged list, whatever the Dean says.
+        warnings.append(_warning("UNMATCHED_EVENT", "Unmatched event: the signed list is not tagged to an event, so "
+                                 "its rows cannot be awarded" + (f"; the document text names {names}" if found_events
+                                 else "; no known event name was found in the document text"), acknowledgeable=False))
     elif any(e.event_id == event.event_id for e in found_events):
         report["event_status"] = "MATCHED"
     elif found_events:
         report["event_status"] = "MISMATCH"
-        problems.append(f"Event mismatch: the document is tagged to '{event.event_name}', but its text names {names}")
+        warnings.append(_warning("EVENT_MISMATCH", f"Event mismatch: the document is tagged to '{event.event_name}', "
+                                 f"but its text names {names}"))
     else:
         report["event_status"] = "NOT_DETECTED"
-        problems.append(f"Unmatched event: '{event.event_name}' was not found in the document text; confirm the list "
-                        f"belongs to this event")
+        warnings.append(_warning("UNMATCHED_EVENT", f"Unmatched event: '{event.event_name}' was not found in the "
+                                 f"document text; confirm the list belongs to this event"))
 
     expected_club = event.club_id if event else None
     if not found_clubs:
@@ -161,10 +164,61 @@ def check_event(db: Session, event: Event | None, title_text: str) -> tuple[dict
         report["club_status"] = "MISMATCH"
         club_names = ", ".join(f"'{c.club_name}'" for c in found_clubs)
         owner = db.get(Club, expected_club).club_name if expected_club else None
-        problems.append(f"Club mismatch: '{event.event_name}' is "
-                        + (f"a {owner} event" if owner else "a non-club event")
-                        + f", but the document names {club_names}")
-    return report, problems
+        warnings.append(_warning("CLUB_MISMATCH", f"Club mismatch: '{event.event_name}' is "
+                                 + (f"a {owner} event" if owner else "a non-club event")
+                                 + f", but the document names {club_names}"))
+    return report, warnings
+
+
+def _warning(code: str, message: str, acknowledgeable: bool = True) -> dict:
+    return {"code": code, "message": message, "acknowledgeable": acknowledgeable}
+
+
+# --- batch-level warnings and their acknowledgment --------------------------------------------------------------
+#
+# A problem with the DOCUMENT (its title does not name the tagged event, or names another club) is one fact about
+# the batch, so it is stored once, in ocr_batch.extracted_metadata["batch_warnings"], and shown once. It is never
+# written into the validation_message of the participant rows: a row is VALID or EXCEPTION only for its own problems.
+# The Dean must acknowledge such a warning, with a reason, before any record is confirmed or the batch is committed;
+# the acknowledgment is stored in extracted_metadata["event_acknowledgment"] (and audited). It is a gate on moving
+# forward, never a validation result: it changes no record's status and bypasses no per-record check.
+
+MIN_REASON_CHARS, MIN_REASON_WORDS = 15, 3
+
+
+def reason_problem(reason: str | None) -> str | None:
+    """Why an acknowledgment reason is not meaningful, or None. A sentence of at least 3 different words."""
+    text = " ".join((reason or "").split())
+    words = {w for w in _words(text)}
+    if len(text) < MIN_REASON_CHARS or len(words) < MIN_REASON_WORDS:
+        return (f"Give a reason of at least {MIN_REASON_CHARS} characters and {MIN_REASON_WORDS} different words, "
+                f"saying why this signed list belongs to the tagged event")
+    return None
+
+
+def batch_warnings(meta: dict | None) -> list[dict]:
+    """The batch-level warnings: [{code, message, acknowledgeable}]. Batches processed before warnings were stored
+    separately only have the old list of sentences (metadata.batch_problems); those are converted here."""
+    meta = meta or {}
+    if "batch_warnings" in meta:
+        return list(meta["batch_warnings"])
+    untagged = (meta.get("event_check") or {}).get("event_status") == "NO_EVENT_TAG"
+    out = []
+    for problem in meta.get("batch_problems", []):
+        code = (issue_codes(problem) or ["OTHER"])[0]
+        out.append(_warning(code, problem, acknowledgeable=not (untagged and code == "UNMATCHED_EVENT")))
+    return out
+
+
+def unacknowledged_warnings(meta: dict | None, event_id: int | None) -> list[dict]:
+    """The acknowledgeable warnings that the Dean has not (validly) acknowledged yet. An acknowledgment counts only
+    for the event it was given for, and only for the warning kinds it named."""
+    needed = [w for w in batch_warnings(meta) if w.get("acknowledgeable")]
+    ack = (meta or {}).get("event_acknowledgment")
+    if needed and ack and ack.get("event_id") == event_id \
+            and {w["code"] for w in needed} <= set(ack.get("warning_codes", [])):
+        return []
+    return needed
 
 
 # --- records ----------------------------------------------------------------------------------------------------
@@ -173,11 +227,11 @@ def _label(r: OcrRecord) -> str:
     return f"page {r.page_number} row {r.row_number}" if r.row_number is not None else f"page {r.page_number}"
 
 
-def validate_records(db: Session, records: list[OcrRecord], event: Event | None,
-                     batch_problems: list[str]) -> list[dict]:
+def validate_records(db: Session, records: list[OcrRecord], event: Event | None) -> list[dict]:
     """Recompute validation_status/validation_message of every VALID/EXCEPTION record of one batch, using the
     values as they are now (including Dean corrections). CONFIRMED and DISMISSED records are left alone, but
-    CONFIRMED ones still count for duplicate detection. Returns the records whose status changed."""
+    CONFIRMED ones still count for duplicate detection. Returns the records whose status changed. Only a record's
+    own problems count: batch-level warnings (batch_warnings) never make a record an exception."""
     live = [r for r in records if r.validation_status != ValidationStatus.DISMISSED]
 
     def key(r: OcrRecord) -> str | None:
@@ -202,8 +256,8 @@ def validate_records(db: Session, records: list[OcrRecord], event: Event | None,
             continue
         problems = record_problems(r, students, awarded, event, groups.get(key(r), []))
         old = r.validation_status
-        r.validation_status = ValidationStatus.EXCEPTION if problems or batch_problems else ValidationStatus.VALID
-        r.validation_message = "; ".join(problems + batch_problems) or None
+        r.validation_status = ValidationStatus.EXCEPTION if problems else ValidationStatus.VALID
+        r.validation_message = "; ".join(problems) or None
         if old != r.validation_status:
             changes.append({"ocr_record_id": r.ocr_record_id, "old": old, "new": r.validation_status})
     return changes

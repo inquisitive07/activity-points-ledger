@@ -37,7 +37,8 @@ from app.models import (AuditLog, Document, DocumentStatus, DocumentType, Event,
                         LedgerStatus, OcrBatch, OcrBatchStatus, OcrRecord, PointLedger, PointLedgerDocument,
                         PointRequest, RequestType, Role, Student, UserAccount, ValidationStatus)
 from app.ocr.pipeline import BATCH_FIELDS
-from app.ocr.validation import MAX_POINTS, OPEN, normalize_usn, validate_records
+from app.ocr.validation import (MAX_POINTS, OPEN, batch_warnings, normalize_usn, reason_problem,
+                                unacknowledged_warnings, validate_records)
 from app.permissions import not_found
 from app.services import documents as docs
 from app.services import request_workflow as wf
@@ -143,6 +144,64 @@ def mark_failed(db: Session, user: UserAccount, batch_id: int, request: Request 
     return batch
 
 
+# --- batch-level event warnings ---------------------------------------------------------------------------------
+
+EVENT_ACK_ACTION = "OCR_EVENT_MISMATCH_ACKNOWLEDGED"
+
+
+def _doc_event_id(db: Session, batch: OcrBatch) -> int | None:
+    return db.scalar(select(Document.event_id).where(Document.document_id == batch.document_id))
+
+
+def require_event_acknowledged(db: Session, batch: OcrBatch) -> None:
+    """The gate in front of every step that moves a batch toward an award (confirm, confirm-valid, commit): the
+    Dean must have acknowledged the batch's event/club warning, with a reason. It adds a requirement and removes
+    none: the per-record and commit checks run exactly as before."""
+    pending = unacknowledged_warnings(batch.extracted_metadata, _doc_event_id(db, batch))
+    if pending:
+        raise HTTPException(409, "This signed list has an event warning that you have not acknowledged: "
+                                 + "; ".join(w["message"] for w in pending)
+                                 + ". Acknowledge it (with a reason) before confirming records or committing the batch")
+
+
+def acknowledge_event_warning(db: Session, user: UserAccount, batch_id: int, reason: str,
+                              request: Request | None = None) -> OcrBatch:
+    """Record the Dean's acknowledgment of the batch-level event/club warning. It is stored in
+    extracted_metadata["event_acknowledgment"] (kept across refreshes, reviews and the commit) and audited in the same
+    transaction. It does not change any record: records are re-validated, which only drops event text that older
+    batches had copied onto every row, and every record keeps its own problems."""
+    _require_dean(user)
+    batch = db.scalar(select(OcrBatch).where(OcrBatch.ocr_batch_id == batch_id).with_for_update())
+    if batch is None:
+        raise not_found("OCR batch")
+    if batch.status != OcrBatchStatus.REVIEW:
+        raise HTTPException(409, f"Batch {batch_id} is {batch.status}; an event warning can be acknowledged only "
+                                 f"while the batch is in REVIEW")
+    meta = batch.extracted_metadata or {}
+    warnings = batch_warnings(meta)
+    event_id = _doc_event_id(db, batch)
+    if any(not w.get("acknowledgeable") for w in warnings):
+        raise HTTPException(409, "The signed list is not tagged to an event. That cannot be acknowledged: no record of "
+                                 "it can be confirmed or awarded")
+    if not warnings:
+        raise HTTPException(409, "This batch has no event warning to acknowledge")
+    if not unacknowledged_warnings(meta, event_id):
+        raise HTTPException(409, "The event warning of this batch has already been acknowledged")
+    problem = reason_problem(reason)
+    if problem:
+        raise HTTPException(422, problem)
+
+    ack = {"acknowledged_by": user.email, "acknowledged_at": _now().isoformat(), "reason": " ".join(reason.split()),
+           "event_id": event_id, "warning_codes": sorted({w["code"] for w in warnings}),
+           "warnings": [w["message"] for w in warnings]}
+    batch.extracted_metadata = {**meta, "event_acknowledgment": ack}        # a new dict: JSONB changes are not tracked
+    db.flush()
+    others = _revalidate(db, batch, exclude=0)
+    audit(db, user.email, EVENT_ACK_ACTION, "ocr_batch", batch_id, old_values={"event_acknowledgment": None},
+          new_values={"event_acknowledgment": ack, "revalidated_records": others}, request=request)
+    return batch
+
+
 # --- record review ----------------------------------------------------------------------------------------------
 
 def _reviewable(db: Session, record_id: int) -> tuple[OcrRecord, OcrBatch]:
@@ -168,8 +227,7 @@ def _event_of(db: Session, batch: OcrBatch) -> Event | None:
 def _revalidate(db: Session, batch: OcrBatch, exclude: int) -> list[dict]:
     records = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch.ocr_batch_id)
                               .order_by(OcrRecord.ocr_record_id)))
-    problems = (batch.extracted_metadata or {}).get("batch_problems", [])
-    changes = validate_records(db, records, _event_of(db, batch), problems)
+    changes = validate_records(db, records, _event_of(db, batch))
     db.flush()
     return [c for c in changes if c["ocr_record_id"] != exclude]
 
@@ -215,7 +273,8 @@ def correct(db: Session, user: UserAccount, record_id: int, changes: dict,
 def confirm(db: Session, user: UserAccount, record_id: int, comment: str | None,
             request: Request | None = None) -> OcrRecord:
     """Accept the record as a candidate award for the CP5 commit. The Dean may confirm over warnings (name mismatch,
-    low confidence, event mismatch); the messages stay on the record as the review history. Not an award."""
+    low confidence); the messages stay on the record as the review history. A batch-level event/club warning must
+    have been acknowledged first (require_event_acknowledged). Not an award."""
     _require_dean(user)
     record, batch = _reviewable(db, record_id)
     _require_open(record, "confirm")
@@ -226,6 +285,7 @@ def confirm(db: Session, user: UserAccount, record_id: int, comment: str | None,
         raise HTTPException(422, "Enter the points before confirming this record")
     if event is None:
         raise HTTPException(422, "The signed list is not tagged to an event, so no record of it can be confirmed")
+    require_event_acknowledged(db, batch)
     if active_award(db, record.matched_student_usn, event.event_id):
         raise HTTPException(409, f"{record.matched_student_usn} already has an ACTIVE award for "
                                  f"'{event.event_name}'; a bulk commit never replaces it. Dismiss this record or "
@@ -286,8 +346,11 @@ def confirm_valid(db: Session, user: UserAccount, batch_id: int, comment: str | 
     if batch.status != OcrBatchStatus.REVIEW:
         raise HTTPException(409, f"Batch {batch_id} is {batch.status}; records can be reviewed only while it is "
                                  f"in REVIEW")
-    revalidated = _revalidate(db, batch, exclude=0)
     event = _event_of(db, batch)
+    if event is None:
+        raise HTTPException(422, "The signed list is not tagged to an event, so no record of it can be confirmed")
+    require_event_acknowledged(db, batch)
+    revalidated = _revalidate(db, batch, exclude=0)
     valid = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch_id,
                                                     OcrRecord.validation_status == V.VALID)
                             .order_by(OcrRecord.page_number, OcrRecord.row_number, OcrRecord.ocr_record_id)
@@ -342,6 +405,7 @@ def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request
     event = db.scalar(select(Event).where(Event.event_id == doc.event_id).with_for_update(read=True))
     if event.event_status == EventStatus.DRAFT:
         raise HTTPException(409, f"'{event.event_name}' is still a DRAFT event; publish it before awarding points")
+    require_event_acknowledged(db, batch)
     earlier = db.scalar(select(OcrBatch.ocr_batch_id).where(OcrBatch.document_id == doc.document_id,
                                                             OcrBatch.status == OcrBatchStatus.COMMITTED))
     if earlier is not None:

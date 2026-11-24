@@ -101,7 +101,7 @@ def _store(db, batch_id: int, doc: Document, extraction: Extraction, engine: str
     if batch.status != OcrBatchStatus.PROCESSING:
         raise NoLongerProcessing(batch_id)
     event = db.get(Event, doc.event_id) if doc.event_id is not None else None
-    report, batch_problems = check_event(db, event, extraction.title_text)
+    report, warnings = check_event(db, event, extraction.title_text)
 
     records = []
     for row in extraction.rows:
@@ -117,7 +117,7 @@ def _store(db, batch_id: int, doc: Document, extraction: Extraction, engine: str
         db.add(record)
         records.append(record)
     db.flush()
-    validate_records(db, records, event, batch_problems)
+    validate_records(db, records, event)          # a record's own problems only; warnings are batch-level
 
     old = snapshot(batch, *BATCH_FIELDS)
     valid = sum(r.validation_status == ValidationStatus.VALID for r in records)
@@ -129,10 +129,10 @@ def _store(db, batch_id: int, doc: Document, extraction: Extraction, engine: str
     batch.exception_count = len(records) - valid
     batch.extracted_metadata = {**(batch.extracted_metadata or {}), **extraction.metadata, "engine": engine,
                                 "title_text": extraction.title_text, "event_check": report,
-                                "batch_problems": batch_problems}
+                                "batch_warnings": warnings}
     db.flush()
     audit(db, batch.started_by, "OCR_BATCH_REVIEW_READY", "ocr_batch", batch_id, old_values=old,
-          new_values=snapshot(batch, *BATCH_FIELDS))
+          new_values={**snapshot(batch, *BATCH_FIELDS), "batch_warning_codes": [w["code"] for w in warnings]})
 
 
 def _fail(db, batch_id: int, message: str) -> None:

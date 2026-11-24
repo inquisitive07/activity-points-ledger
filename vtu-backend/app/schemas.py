@@ -318,6 +318,9 @@ class OcrBatchOut(BaseModel):
     error_message: str | None
     record_counts: dict[str, int]         # current number of records per validation_status
     issue_counts: dict[str, int]          # EXCEPTION records per issue code (see OcrRecordOut.issues)
+    batch_warnings: list[dict]            # document-level warnings [{code, message, acknowledgeable}], never per record
+    event_acknowledgment: dict | None     # the Dean's stored acknowledgment (who, when, why), if any
+    event_acknowledgment_required: bool   # True while a REVIEW batch has a warning the Dean has not acknowledged
 
 
 class OcrRecordOut(BaseModel):
@@ -368,6 +371,26 @@ class OcrReviewIn(BaseModel):
     @classmethod
     def strip(cls, v):
         return _clean(v)
+
+
+class OcrAcknowledgeIn(BaseModel):
+    """The Dean's acknowledgment of a batch-level event/club warning. The reason is mandatory and audited."""
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(max_length=1000)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def strip(cls, v):
+        return " ".join(v.split()) if isinstance(v, str) else v
+
+    @field_validator("reason")
+    @classmethod
+    def meaningful(cls, v):
+        from app.ocr.validation import reason_problem
+        problem = reason_problem(v)
+        if problem:
+            raise ValueError(problem)
+        return v
 
 
 class OcrConfirmValidOut(BaseModel):
