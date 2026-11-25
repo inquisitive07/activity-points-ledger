@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useToast } from '../context/ToastContext.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
@@ -6,6 +6,7 @@ import { formatPoints, statusLabel } from '../utils/format.js';
 import { Page, Card, Field, Badge, Table, row, Loading, ErrorState, BTN, GHOST, INPUT } from '../components/ui.jsx';
 import { DocumentList } from '../components/Documents.jsx';
 import { LedgerTable, PointsProgress } from '../components/Ledger.jsx';
+import { SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
 
 const STUDENT_STATUSES = ['ACTIVE', 'GRADUATED', 'INACTIVE', 'ARCHIVED'];
 
@@ -68,7 +69,7 @@ function StudentDetail({ usn, onChanged, onClose }) {
   return (
     <Card title={`${s.name} · ${s.usn}`}>
       <div className="flex flex-wrap gap-2 items-center text-sm mb-3">
-        <Badge s={s.student_status} /> <span>{s.department_code}</span> · <span>{statusLabel(s.entry_type)} entry</span>
+        <Badge s={s.student_status} /> <span>{s.department_code}</span> · <span>Semester {semesterLabel(s.current_semester)}</span> · <span>{statusLabel(s.entry_type)} entry</span>
         <button type="button" className={`${GHOST} ml-auto`} onClick={onClose}>Close</button>
       </div>
       {error && <ErrorState error={error} title="Could not refresh" onRetry={reload} />}
@@ -86,25 +87,28 @@ function StudentDetail({ usn, onChanged, onClose }) {
 }
 
 export default function DeanStudents() {
-  const [q, setQ] = useState('');
-  const [search, setSearch] = useState('');
   const [selected, setSelected] = useState(null);
-  useEffect(() => { const t = setTimeout(() => setSearch(q.trim()), 300); return () => clearTimeout(t); }, [q]);
-  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/students', { signal, query: { q: search } }), [search]);
+  const f = useStudentFilters();
+  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/students', { signal, query: f.query }), f.deps);
 
   return (
     <Page title="Students" sub="All students with backend point totals. Change a student's lifecycle status; nothing is ever deleted.">
       <Card>
-        <div className="flex flex-wrap gap-2 mb-3 items-center">
-          <input className={`${INPUT} max-w-sm`} placeholder="Search name or USN…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="flex flex-wrap gap-3 mb-3 items-end">
+          <Field label="Search" className="w-full max-w-sm">
+            <input className={INPUT} placeholder="Search name or USN…" value={f.q} onChange={(e) => f.setQ(e.target.value)} />
+          </Field>
+          <SemesterFilter value={f.semester} onChange={f.setSemester} />
           {loading && data && <span className="text-xs text-mute" role="status">Searching…</span>}
         </div>
         {error && <ErrorState error={error} onRetry={reload} />}
         {loading && !data ? <Loading label="Loading students…" /> : (
-          <Table cols={['USN', 'Name', 'Dept', 'Entry', 'Status', 'Earned', 'Required', 'Target', '']}
-            empty={search ? 'No students match this search.' : 'No students found.'}
+          <Table cols={['USN', 'Name', 'Dept', semesterColumn(f.order, f.cycleOrder), 'Entry', 'Status', 'Earned', 'Required', 'Target', '']}
+            empty={f.filtered ? 'No students match these filters.' : 'No students found.'}
             rows={(data || []).map((s) => row(s.usn, [
-              <span className="font-mono text-xs">{s.usn}</span>, s.name, s.department_code, statusLabel(s.entry_type),
+              <span className="font-mono text-xs">{s.usn}</span>, s.name, s.department_code,
+              s.current_semester == null ? <span className="text-mute text-xs" title="No semester is recorded for this student">{semesterLabel(null)}</span> : s.current_semester,
+              statusLabel(s.entry_type),
               <Badge s={s.student_status} />,
               <b>{formatPoints(s.earned_points)}</b>, formatPoints(s.required_points),
               <Badge s={s.target_reached ? 'Target reached' : 'Below target'} tone={s.target_reached ? 'ok' : 'warn'} />,

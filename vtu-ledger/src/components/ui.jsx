@@ -74,7 +74,11 @@ export const Stat = ({ n, label, tone = 'text-ink' }) => (
 export const Table = ({ cols, rows, empty = 'Nothing here yet.' }) => (
   <div className="overflow-x-auto">
     <table className="w-full text-sm">
-      <thead><tr>{cols.map((c) => <th key={c} className="text-left text-xs uppercase text-mute py-2 px-2 border-b border-soft/50">{c}</th>)}</tr></thead>
+      <thead><tr>{cols.map((c) => (
+        // A column is a plain label, or { key, node, ariaSort } for a header that holds a control (a sort button).
+        <th key={typeof c === 'string' ? c : c.key} aria-sort={typeof c === 'string' ? undefined : c.ariaSort}
+          className="text-left text-xs uppercase text-mute py-2 px-2 border-b border-soft/50">{typeof c === 'string' ? c : c.node}</th>
+      ))}</tr></thead>
       <tbody>
         {rows.length ? rows.map((r) => (
           <tr key={r.key} className={`border-b border-soft/30 hover:bg-soft/20 ${r.cls || ''}`}>

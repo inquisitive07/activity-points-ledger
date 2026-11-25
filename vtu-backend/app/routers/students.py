@@ -1,5 +1,7 @@
 """Student directory and point summary. Scope is enforced in the query (app/permissions.py), not in the frontend."""
-from fastapi import APIRouter, Depends, Request
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -22,18 +24,37 @@ def summaries(user: UserAccount):
 def summary_out(row) -> StudentSummaryOut:
     s = row.Student
     return StudentSummaryOut(usn=s.usn, name=s.name, department_code=s.department_code, entry_type=s.entry_type,
-                             student_status=s.student_status, required_points=row.required_points,
+                             student_status=s.student_status, current_semester=s.current_semester,
+                             required_points=row.required_points,
                              earned_points=row.earned_points, remaining_points=row.remaining_points,
                              target_reached=row.target_reached)
 
 
 @router.get("", response_model=list[StudentSummaryOut])
-def list_students(q: str = "", user: UserAccount = Depends(readers), db: Session = Depends(get_db)):
+def list_students(q: str = "",
+                  semester: int | None = Query(None, ge=1, le=8, description="Only students in this semester (1-8)"),
+                  semester_unknown: bool = Query(False, description="Only students whose semester is not recorded"),
+                  sort: Literal["usn", "semester"] = "usn", order: Literal["asc", "desc"] = "asc",
+                  user: UserAccount = Depends(readers), db: Session = Depends(get_db)):
+    """The caller's visible students (scope first: a HOD still sees only their own department), then the filters.
+    `sort` is an allowlist (anything else is a 422), `order` applies to it. Students without a recorded semester
+    always sort last, in either direction, and USN ascending is the tie-break, so the order is the same on every call."""
+    if semester is not None and semester_unknown:
+        raise HTTPException(422, "Use either semester or semester_unknown, not both")
     stmt = summaries(user)
     if q.strip():
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(or_(func.lower(Student.name).like(like), func.lower(Student.usn).like(like)))
-    return [summary_out(row) for row in db.execute(stmt.order_by(Student.usn))]
+    if semester is not None:
+        stmt = stmt.where(Student.current_semester == semester)
+    if semester_unknown:
+        stmt = stmt.where(Student.current_semester.is_(None))
+    if sort == "semester":
+        by_semester = Student.current_semester.desc() if order == "desc" else Student.current_semester.asc()
+        ordering = (by_semester.nulls_last(), Student.usn.asc())
+    else:
+        ordering = (Student.usn.desc() if order == "desc" else Student.usn.asc(),)
+    return [summary_out(row) for row in db.execute(stmt.order_by(*ordering))]
 
 
 @router.get("/{usn}", response_model=StudentDetailOut)

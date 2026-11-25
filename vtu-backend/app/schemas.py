@@ -36,6 +36,7 @@ class StudentSummaryOut(BaseModel):
     department_code: str
     entry_type: str
     student_status: str
+    current_semester: int | None = None       # 1-8, or None when it is not recorded (for example graduated students)
     required_points: Decimal
     earned_points: Decimal
     remaining_points: Decimal

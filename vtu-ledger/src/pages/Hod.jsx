@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { api } from '../api/client.js';
@@ -8,6 +8,7 @@ import { Page, Card, Field, Badge, Stat, Table, row, Loading, ErrorState, BTN, G
 import { DocumentList } from '../components/Documents.jsx';
 import { LedgerTable, PointsProgress } from '../components/Ledger.jsx';
 import { ReviewNote } from '../components/Review.jsx';
+import { SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
 
 const TARGET_FILTERS = { ALL: 'All students', BELOW: 'Below target', REACHED: 'Target reached' };
 const byTarget = (filter) => (s) => filter === 'ALL' || (filter === 'REACHED') === !!s.target_reached;
@@ -66,7 +67,7 @@ function StudentDetail({ usn, requests, onClose }) {
   return (
     <Card title={`${s.name} · ${s.usn}`}>
       <div className="flex flex-wrap gap-2 items-center text-sm mb-3">
-        <Badge s={s.student_status} /> <span>{s.department_code}</span> · <span>{statusLabel(s.entry_type)} entry</span>
+        <Badge s={s.student_status} /> <span>{s.department_code}</span> · <span>Semester {semesterLabel(s.current_semester)}</span> · <span>{statusLabel(s.entry_type)} entry</span>
         <button type="button" className={`${GHOST} ml-auto`} onClick={onClose}>Close</button>
       </div>
       {error && <ErrorState error={error} title="Could not refresh" onRetry={reload} />}
@@ -88,14 +89,12 @@ export default function Hod() {
   const selected = params.get('usn');
   const select = (usn) => setParams(usn ? { usn } : {}, { replace: true });
 
-  const [q, setQ] = useState('');
-  const [search, setSearch] = useState('');
+  const f = useStudentFilters();
   const [target, setTarget] = useState('ALL');
   const [lookup, setLookup] = useState('');
-  useEffect(() => { const t = setTimeout(() => setSearch(q.trim()), 300); return () => clearTimeout(t); }, [q]);
 
   const all = useApi(({ signal }) => api.get('/students', { signal }), []);
-  const list = useApi(({ signal }) => api.get('/students', { signal, query: { q: search } }), [search]);
+  const list = useApi(({ signal }) => api.get('/students', { signal, query: f.query }), f.deps);
   const requests = useApi(({ signal }) => api.get('/requests', { signal }), []);
   const shown = (list.data || []).filter(byTarget(target));
 
@@ -107,8 +106,9 @@ export default function Hod() {
       <Card>
         <div className="flex flex-wrap gap-3 mb-3 items-end">
           <Field label="Search" className="w-full max-w-sm">
-            <input className={INPUT} placeholder="Name or USN…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className={INPUT} placeholder="Name or USN…" value={f.q} onChange={(e) => f.setQ(e.target.value)} />
           </Field>
+          <SemesterFilter value={f.semester} onChange={f.setSemester} />
           <Field label="Target" className="w-44">
             <select className={INPUT} value={target} onChange={(e) => setTarget(e.target.value)}>
               {Object.entries(TARGET_FILTERS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
@@ -124,10 +124,12 @@ export default function Hod() {
         </div>
         {list.error && <ErrorState error={list.error} title="Could not load students" onRetry={list.reload} />}
         {list.loading && !list.data ? <Loading label="Loading students…" /> : (
-          <Table cols={['USN', 'Name', 'Entry', 'Status', 'Earned', 'Required', 'Remaining', 'Target', '']}
-            empty={search || target !== 'ALL' ? 'No students match these filters.' : 'No students in your department.'}
+          <Table cols={['USN', 'Name', semesterColumn(f.order, f.cycleOrder), 'Entry', 'Status', 'Earned', 'Required', 'Remaining', 'Target', '']}
+            empty={f.filtered || target !== 'ALL' ? 'No students match these filters.' : 'No students in your department.'}
             rows={shown.map((s) => row(s.usn, [
-              <span className="font-mono text-xs">{s.usn}</span>, s.name, statusLabel(s.entry_type),
+              <span className="font-mono text-xs">{s.usn}</span>, s.name,
+              s.current_semester == null ? <span className="text-mute text-xs" title="No semester is recorded for this student">{semesterLabel(null)}</span> : s.current_semester,
+              statusLabel(s.entry_type),
               <Badge s={s.student_status} />,
               <b>{formatPoints(s.earned_points)}</b>, formatPoints(s.required_points), formatPoints(s.remaining_points),
               <Badge s={s.target_reached ? 'Target reached' : 'Below target'} tone={s.target_reached ? 'ok' : 'warn'} />,
