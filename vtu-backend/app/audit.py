@@ -31,7 +31,9 @@ def client_ip(request: Request | None) -> str | None:
 
 
 def audit(db: Session, user_email: str | None, action: str, entity_type: str, entity_id: int | None = None, *,
-          old_values: dict | None = None, new_values: dict | None = None, request: Request | None = None) -> None:
-    db.add(AuditLog(user_email=user_email, action=action, entity_type=entity_type,
-                    entity_id=NO_ENTITY_ID if entity_id is None else entity_id,
-                    old_values=old_values, new_values=new_values, ip_address=client_ip(request)))
+          old_values: dict | None = None, new_values: dict | None = None, request: Request | None = None) -> AuditLog:
+    entry = AuditLog(user_email=user_email, action=action, entity_type=entity_type,
+                     entity_id=NO_ENTITY_ID if entity_id is None else entity_id,
+                     old_values=old_values, new_values=new_values, ip_address=client_ip(request))
+    db.add(entry)
+    return entry

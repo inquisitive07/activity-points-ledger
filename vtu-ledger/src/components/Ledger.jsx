@@ -1,23 +1,24 @@
 import { formatDate, formatPoints, progressPercent, statusLabel } from '../utils/format.js';
-import { Badge, Table, row } from './ui.jsx';
+import { Badge, ProgressBar, Table, row } from './ui.jsx';
 
 /** Earned / required progress from a GET /students/{usn} summary. Totals come from the API, never from the rows. */
-export function PointsProgress({ summary }) {
+export function PointsProgress({ summary, compact = false }) {
   const done = !!summary.target_reached;
   const pct = progressPercent(summary.earned_points, summary.required_points);
   return (
-    <>
-      <div className="flex justify-between text-sm mb-1">
-        <span><b className="text-lg">{formatPoints(summary.earned_points)}</b> / {formatPoints(summary.required_points)} points</span>
-        <Badge s={done ? 'Target reached' : 'In progress'} tone={done ? 'ok' : 'warn'} />
+    <div>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <span className={`${compact ? 'text-2xl' : 'text-3xl'} font-semibold tabular-nums tracking-tight text-ink`}>{formatPoints(summary.earned_points)}</span>
+          <span className="ml-1 text-sm text-mute">/ {formatPoints(summary.required_points)} points</span>
+        </div>
+        <Badge s={done ? 'Target reached' : 'In progress'} tone={done ? 'ok' : 'brand'} />
       </div>
-      <div className="h-3 rounded-full bg-blush border border-soft/50 overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
-        <div className={`h-full ${done ? 'bg-ok' : 'bg-brand'}`} style={{ width: `${pct}%` }} />
-      </div>
-      <div className="text-xs text-mute mt-1">
-        {done ? 'Target reached.' : `${formatPoints(summary.remaining_points)} points remaining.`} Only active awards count towards the total.
-      </div>
-    </>
+      <ProgressBar value={pct} tone={done ? 'ok' : 'brand'} label="Activity point progress" className="mt-3" />
+      <p className="mt-2 text-xs text-mute">
+        {done ? 'Target reached.' : `${formatPoints(summary.remaining_points)} points remaining.`} Only official awards approved by the Dean count; pending requests do not.
+      </p>
+    </div>
   );
 }
 
@@ -32,14 +33,14 @@ export function LedgerTable({ ledger = [], showIds = false, empty = 'No official
     : l.supersedes_ledger_id != null ? `Corrects award #${l.supersedes_ledger_id}`
     : l.status === 'REVOKED' ? 'Revoked; not counted' : '');
   return (
-    <Table cols={[...(showIds ? ['Award'] : []), 'Event', 'Points', 'Awarded', 'Source', 'Status']} empty={empty}
+    <Table cols={[...(showIds ? ['Award'] : []), 'Event', 'Points', { label: 'Awarded', className: 'hidden sm:table-cell' }, { label: 'Source', className: 'hidden md:table-cell' }, 'Status']} empty={empty}
       rows={ledger.map((l) => row(l.ledger_id, [
         ...(showIds ? [`#${l.ledger_id}`] : []),
         l.event_name || '—',
-        <span className={inactive(l) ? 'line-through' : 'font-semibold'}>{formatPoints(l.points_awarded)}</span>,
-        formatDate(l.award_date),
+        <span className={`tabular-nums ${inactive(l) ? 'line-through' : 'font-semibold text-ink'}`}>{formatPoints(l.points_awarded)}</span>,
+        <span className="whitespace-nowrap">{formatDate(l.award_date)}</span>,
         statusLabel(l.source_type),
-        <div><Badge s={l.status} />{note(l) && <div className="text-xs text-mute mt-1">{note(l)}</div>}</div>,
+        <div><Badge s={l.status} />{note(l) && <div className="mt-1 text-xs text-mute">{note(l)}</div>}</div>,
       ], inactive(l) ? 'text-mute' : ''))} />
   );
 }

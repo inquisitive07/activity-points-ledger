@@ -34,33 +34,35 @@ def font(size=30):
 
 
 def render_page(rows, layout="rvce", title=None, header=True, first_serial=1, footer=True, signature=True,
-                height=None) -> Image.Image:
-    """One page. rows: list of dicts {name, usn, points} where a value of None leaves that cell empty."""
+                height=None, row_h=ROW_H) -> Image.Image:
+    """One page. rows: list of dicts {name, usn, points} where a value of None leaves that cell empty. row_h is the
+    row pitch; the real RVCE lists are printed about as densely as row_h=36 (pitch close to the text height)."""
     cols = LAYOUTS[layout]
     n_lines = len(rows) + (3 if title else 0) + (1 if header else 0) + (3 if footer else 0)
-    img = Image.new("RGB", (WIDTH, height or TOP * 2 + ROW_H * n_lines), "white")
+    img = Image.new("RGB", (WIDTH, height or TOP * 2 + row_h * n_lines), "white")
     draw, f = ImageDraw.Draw(img), font()
     y = TOP
     if title:
         draw.text((50, y), title, fill="black", font=font(32))
-        y += ROW_H * 2
+        y += row_h * 2
     if header:
         for _, label, x in cols:
             draw.text((x, y), label, fill="black", font=f)
-        draw.line((40, y + 40, WIDTH - 40, y + 40), fill="black", width=2)
-        y += ROW_H
+        rule = min(40, row_h - 4)                       # 40 at the default pitch, as before
+        draw.line((40, y + rule, WIDTH - 40, y + rule), fill="black", width=2)
+        y += row_h
     for i, r in enumerate(rows):
         values = {"serial": str(first_serial + i), **r}
         for role, _, x in cols:
             if values.get(role) is not None:
                 draw.text((x, y), values[role], fill="black", font=f)
-        y += ROW_H
+        y += row_h
     if footer:
-        y += ROW_H // 2
+        y += row_h // 2
         draw.text((WIDTH - 360, y), FOOTER[0], fill="black", font=f)
         if signature:
-            draw.text((WIDTH - 360, y + ROW_H), SIGNATURE_NUMBERS[0], fill="black", font=f)
-        draw.text((WIDTH - 460, y + ROW_H * 2), FOOTER[1], fill="black", font=f)
+            draw.text((WIDTH - 360, y + row_h), SIGNATURE_NUMBERS[0], fill="black", font=f)
+        draw.text((WIDTH - 460, y + row_h * 2), FOOTER[1], fill="black", font=f)
     return img
 
 

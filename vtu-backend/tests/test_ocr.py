@@ -47,11 +47,13 @@ class FakeExtractor(Extractor):
         self.rows, self.title, self.error, self.calls = good_rows(), CLOUD_TITLE, None, 0
         self.during = None                  # optional callback run mid-extraction (simulates concurrent actions)
 
-    def extract(self, data, mime_type):
+    def extract(self, data, mime_type, progress=None):
         self.calls += 1
         assert data.startswith(b"%PDF-") and mime_type == "application/pdf"     # bytes came through storage
         if self.during:
             self.during()
+        if progress:
+            progress(1, 1)                  # as the real extractor does after each page
         if self.error:
             raise self.error
         for i, r in enumerate(self.rows, 1):
@@ -126,6 +128,11 @@ def records(api, as_, batch_id) -> list[dict]:
     r = api.get(f"/ocr/batches/{batch_id}/records", headers=as_(DEAN))
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def override(codes, reason="Checked the signed list and the student record; this row is correct"):
+    """Body of an explicit Dean override confirming over these warnings."""
+    return {"override": True, "acknowledged_warnings": codes, "comment": reason}
 
 
 def by_usn(recs, usn):
@@ -290,6 +297,9 @@ def test_low_confidence_is_never_matched_automatically(api, as_, db, fake):
     assert r.status_code == 200 and r.json()["matched_student_usn"] == NEHA
     assert r.json()["validation_status"] == "EXCEPTION" and "Low OCR confidence" in r.json()["validation_message"]
     r = api.post(f"/ocr/records/{rec['ocr_record_id']}/confirm", headers=as_(DEAN))
+    assert r.status_code == 422 and "confirm with an override" in r.json()["detail"]          # never silently
+    r = api.post(f"/ocr/records/{rec['ocr_record_id']}/confirm", headers=as_(DEAN),
+                 json=override(["LOW_CONFIDENCE"]))
     assert r.status_code == 200 and r.json()["validation_status"] == "CONFIRMED"
 
 
@@ -596,12 +606,19 @@ def test_dismissing_a_duplicate_revalidates_the_other_row(api, as_, db, fake):
 
 
 def test_only_one_confirmed_record_per_student_in_a_batch(api, as_, db, fake):
+    """A duplicate row is a blocking issue: neither row can be confirmed (not even with an override) until the other
+    one is dismissed, and once one is confirmed the other stays blocked."""
     fake.rows = [row(NEHA, "Neha Patil"), row(NEHA, "Neha Patil", "15")]
     _, recs = run(api, as_, db)
     first, second = (r["ocr_record_id"] for r in recs)
+    for body in (None, override(["DUPLICATE_ROW"])):
+        r = api.post(f"/ocr/records/{first}/confirm", headers=as_(DEAN), json=body)
+        assert r.status_code == 422 and "cannot be overridden" in r.json()["detail"]
+    assert api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN)).status_code == 200
     assert api.post(f"/ocr/records/{first}/confirm", headers=as_(DEAN)).status_code == 200
-    r = api.post(f"/ocr/records/{second}/confirm", headers=as_(DEAN))
-    assert r.status_code == 409 and "already confirmed" in r.json()["detail"]
+    assert api.post(f"/ocr/records/{second}/reopen", headers=as_(DEAN)).json()["issues"] == ["DUPLICATE_ROW"]
+    r = api.post(f"/ocr/records/{second}/confirm", headers=as_(DEAN), json=override(["DUPLICATE_ROW"]))
+    assert r.status_code == 422 and "Dismiss or correct the other row" in r.json()["detail"]
 
 
 def test_confirm_needs_points(api, as_, db, fake):
@@ -1236,7 +1253,8 @@ def test_non_active_student_rows_need_an_explicit_confirmation(api, as_, db, fak
     r = api.post(f"/ocr/batches/{b['ocr_batch_id']}/confirm-valid", headers=as_(DEAN))
     assert r.status_code == 200 and r.json()["records_confirmed"] == 2
     assert by_usn(records(api, as_, b["ocr_batch_id"]), KARTHIK)["validation_status"] == "EXCEPTION"
-    assert api.post(f"/ocr/records/{karthik['ocr_record_id']}/confirm", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{karthik['ocr_record_id']}/confirm", headers=as_(DEAN),
+                    json=override(["STUDENT_NOT_ACTIVE"])).status_code == 200
     assert commit(api, as_, b["ocr_batch_id"])["awards_created"] == 3
 
 
@@ -1422,6 +1440,80 @@ def test_a_failure_after_being_marked_failed_keeps_the_recovery_message(api, as_
     assert audits(db, "OCR_BATCH_FAILED", bid) == []                     # the late failure changed nothing
 
 
+# --- page progress ---------------------------------------------------------------------------------------------------
+
+class PagedExtractor(FakeExtractor):
+    """Reports progress page by page, as PaddleExtractor does, and records what the batch showed after each page."""
+
+    def __init__(self, db, pages=3, after_page=None):
+        super().__init__()
+        self.db, self.pages, self.after_page, self.seen, self.read = db, pages, after_page, [], 0
+
+    def extract(self, data, mime_type, progress=None):
+        for page in range(1, self.pages + 1):
+            self.read = page
+            if self.after_page:
+                self.after_page(page)
+            progress(page, self.pages)
+            bid = self.db.scalar(select(func.max(OcrBatch.ocr_batch_id)))
+            self.seen.append(dict(self.db.get(OcrBatch, bid).extracted_metadata["progress"]))
+        return Extraction(pages_processed=self.pages, rows=good_rows(), title_text=CLOUD_TITLE)
+
+
+def test_progress_is_recorded_after_every_page(api, as_, db):
+    from app.main import app
+    paged = PagedExtractor(db)
+    app.dependency_overrides[get_extractor] = lambda: paged
+    bid = start(api, as_, signed_list(api, as_, db))["ocr_batch_id"]
+    assert [(p["pages_done"], p["pages_total"]) for p in paged.seen] == [(1, 3), (2, 3), (3, 3)]
+    assert all(datetime.fromisoformat(p["updated_at"]) for p in paged.seen)
+    b = batch(api, as_, bid)
+    assert b["status"] == "REVIEW" and b["extracted_metadata"]["progress"]["pages_done"] == 3
+    assert len(records(api, as_, bid)) == 3
+    assert audits(db, "OCR_BATCH_REVIEW_READY", bid)                    # progress itself is not audited
+
+
+def test_a_batch_that_is_still_reading_pages_is_not_stale(api, as_, db, fake):
+    """Staleness is measured from the last page that finished, so a long document that is still being read cannot be
+    marked failed; once pages stop coming for OCR_STALE_MINUTES it can."""
+    from app.config import settings
+    doc = signed_list(api, as_, db)
+    bid = stalled(db, doc, minutes_ago=600)
+    b = db.get(OcrBatch, bid)
+    recent = datetime.now(timezone.utc) - timedelta(minutes=settings.ocr_stale_minutes - 5)
+    b.extracted_metadata = {"progress": {"pages_done": 12, "pages_total": 40, "updated_at": recent.isoformat()}}
+    db.commit()
+    r = mark_failed(api, as_, bid)
+    assert r.status_code == 409 and "may still be running" in r.json()["detail"]
+    old = datetime.now(timezone.utc) - timedelta(minutes=settings.ocr_stale_minutes + 1)
+    b.extracted_metadata = {"progress": {"pages_done": 12, "pages_total": 40, "updated_at": old.isoformat()}}
+    db.commit()
+    assert mark_failed(api, as_, bid).status_code == 200
+
+
+def test_unreadable_progress_falls_back_to_the_start_of_processing(api, as_, db, fake):
+    doc = signed_list(api, as_, db)
+    bid = stalled(db, doc, minutes_ago=600)
+    db.get(OcrBatch, bid).extracted_metadata = {"progress": {"pages_done": 1, "updated_at": "not a time"}}
+    db.commit()
+    assert mark_failed(api, as_, bid).status_code == 200
+
+
+def test_a_batch_marked_failed_stops_reading_further_pages(api, as_, db, monkeypatch):
+    from app.main import app
+    mark = _mark_failed_from_another_session(db, monkeypatch)
+    paged = PagedExtractor(db, pages=5, after_page=lambda page: mark() if page == 2 else None)
+    app.dependency_overrides[get_extractor] = lambda: paged
+    before = official_state(db)
+    bid = start(api, as_, signed_list(api, as_, db))["ocr_batch_id"]
+    assert paged.read == 2                                               # pages 3-5 were never read
+    b = batch(api, as_, bid)
+    assert b["status"] == "FAILED" and "No records were created" in b["error_message"]
+    assert b["extracted_metadata"]["progress"]["pages_done"] == 1        # the last page recorded before the stop
+    assert records(api, as_, bid) == [] and official_state(db) == before
+    assert audits(db, "OCR_BATCH_FAILED", bid) == [] and audits(db, "OCR_BATCH_REVIEW_READY", bid) == []
+
+
 # --- the real RVCE column order through the whole pipeline ---------------------------------------------------------
 
 class LinesExtractor(Extractor):
@@ -1431,7 +1523,7 @@ class LinesExtractor(Extractor):
     def __init__(self, lines):
         self.lines = lines
 
-    def extract(self, data, mime_type):
+    def extract(self, data, mime_type, progress=None):
         ex = rows_from_lines(self.lines, 1)
         ex.title_text = ex.title_text or ""
         return ex

@@ -9,6 +9,7 @@ from app.audit import audit
 from app.db import get_db
 from app.deps import LOGOUT, Auth, get_auth, get_current_user
 from app.models import AccountStatus, Club, Department, Role, Student, UserAccount
+from app.ocr.usn_policy import usn_format_ok
 from app.schemas import LoginIn, TokenOut, UserOut
 from app.security import create_token, hash_password, verify_password
 
@@ -32,21 +33,37 @@ def to_out(user: UserAccount, db: Session) -> UserOut:
     return out
 
 
+def find_account(db: Session, identifier: str) -> UserAccount | None:
+    """The account a login identifier names: a college email (any role), or a USN (student accounts only).
+
+    A USN is resolved through user_account.student_usn and only when exactly one STUDENT account has it; anything else
+    (no account, several accounts, a USN outside the approved formats) is treated as an unknown account. The identity
+    in the token is still the account's email."""
+    if "@" in identifier:
+        return db.get(UserAccount, identifier.lower())
+    usn = identifier.replace(" ", "").upper()
+    if not usn_format_ok(usn):
+        return None
+    accounts = db.scalars(select(UserAccount).where(UserAccount.student_usn == usn,
+                                                    UserAccount.role == Role.STUDENT).limit(2)).all()
+    return accounts[0] if len(accounts) == 1 else None
+
+
 @router.post("/login", response_model=TokenOut)
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
-    email = body.email.strip().lower()
-    key = f"{email}|{request.client.host if request.client else '-'}"
+    identifier = body.email.strip()
+    key = f"{identifier.lower()}|{request.client.host if request.client else '-'}"
     ratelimit.check(key)
-    user = db.get(UserAccount, email)
+    user = find_account(db, identifier)
     password_ok = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
     if not user or not password_ok:
         ratelimit.record_failure(key)
-        # The typed email is recorded only when it names a real account (user_email): an unknown "email" may be a
-        # password typed into the wrong field, and must not end up in the audit log.
+        # The typed email or USN is recorded only when it names a real account (user_email): an unknown identifier
+        # may be a password typed into the wrong field, and must not end up in the audit log.
         audit(db, user.email if user else None, "LOGIN_FAILED", "user_account",
               new_values={"reason": "wrong_password" if user else "unknown_account"}, request=request)
         db.commit()
-        raise HTTPException(401, "Invalid email or password")
+        raise HTTPException(401, "Invalid email/USN or password")
     if user.account_status != AccountStatus.ACTIVE:
         audit(db, user.email, "LOGIN_REJECTED", "user_account",
               new_values={"reason": "account_disabled"}, request=request)

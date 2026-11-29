@@ -26,7 +26,9 @@ _document_count = (select(func.count()).select_from(PointRequestDocument)
 
 def _rows(user: UserAccount):
     return (select(PointRequest, Student.name, Event.event_name, Event.club_id, _award_of, _document_count)
-            .join(Student, Student.usn == PointRequest.usn).join(Event, Event.event_id == PointRequest.event_id)
+            .join(Student, Student.usn == PointRequest.usn)
+            # outer: a claim naming an unregistered event has no event row (claimed_event_name instead)
+            .outerjoin(Event, Event.event_id == PointRequest.event_id)
             .where(request_scope(user)))
 
 
@@ -92,7 +94,7 @@ def club_review(request_id: int, body: ClubReviewIn, request: Request,
 def dean_review(request_id: int, body: DeanReviewIn, request: Request,
                 user: UserAccount = Depends(require_roles(Role.DEAN)), db: Session = Depends(get_db)):
     with write_transaction(db):
-        wf.dean_review(db, user, request_id, body.action, body.comment, request)
+        wf.dean_review(db, user, request_id, body.action, body.comment, request, event_id=body.event_id)
     return _load(db, user, request_id)
 
 

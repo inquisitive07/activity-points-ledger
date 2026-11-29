@@ -3,7 +3,12 @@ students, events or the database. Matching and validation (app/ocr/validation.py
 (app/ocr/pipeline.py) work only with the types below, so the OCR engine can be replaced without touching them.
 """
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
+
+# progress(pages_done, pages_total): called after each page; pages_total is None when it is not known in advance.
+# It may raise to stop the extraction (the pipeline does so when the batch has been marked FAILED meanwhile).
+Progress = Callable[[int, "int | None"], None]
 
 
 class ExtractionError(Exception):
@@ -19,7 +24,7 @@ class ExtractedRow:
     usn: str | None
     name: str | None
     points: str | None
-    confidence: float | None                  # lowest confidence of the text that makes up the row, 0..1
+    confidence: float | None                  # lowest confidence of the text the USN/NAME/POINTS were read from, 0..1
     raw: dict = field(default_factory=dict)   # engine output for this row (text, cells, boxes)
     structure_issue: str | None = None        # set when the row did not have the expected USN / NAME / POINTS shape
 
@@ -36,5 +41,6 @@ class Extractor(ABC):
     name = "extractor"
 
     @abstractmethod
-    def extract(self, data: bytes, mime_type: str) -> Extraction:
-        """Read `data` (a PDF, JPEG or PNG). Raises ExtractionError when no participant table can be read."""
+    def extract(self, data: bytes, mime_type: str, progress: Progress | None = None) -> Extraction:
+        """Read `data` (a PDF, JPEG or PNG). Raises ExtractionError when no participant table can be read.
+        An exception raised by `progress` ends the extraction and is passed on unchanged."""

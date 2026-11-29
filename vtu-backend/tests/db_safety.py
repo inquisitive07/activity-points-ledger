@@ -10,8 +10,8 @@ from sqlalchemy.engine import URL
 # a container. Port 5432 on the Mac is the separate Homebrew server and is deliberately absent.
 ALLOWED_SERVERS = frozenset({("localhost", 5433), ("127.0.0.1", 5433), ("db", 5432)})
 # Never created, dropped or migrated by tests, whatever the configuration says.
-PROTECTED_DATABASES = frozenset({"vtu_ledger", "postgres", "template0", "template1"})
-EXPECTED_HEAD = "v2_0001"
+PROTECTED_DATABASES = frozenset({"vtu_ledger", "vtu_ledger_frontend", "postgres", "template0", "template1"})
+EXPECTED_HEAD = "v2_0002"          # the v2 history: v2_0001 baseline, v2_0002 claimed_event_name
 _TEST_DB_NAME = re.compile(r"[a-z][a-z0-9_]*_test")
 
 
@@ -57,7 +57,7 @@ def check_connected_database(connection, expected: str) -> None:
 
 
 def check_head(script_directory) -> None:
-    """Only the 14-table baseline history may be applied to the test database."""
+    """Only the v2 history (the 14-table baseline and its approved successors) may be applied to the test database."""
     heads = list(script_directory.get_heads())
     if heads != [EXPECTED_HEAD]:
         raise UnsafeTestDatabase(f"Alembic head is {heads}, expected [{EXPECTED_HEAD!r}]")

@@ -9,8 +9,9 @@ the file as it always did) and once with it on. Each case asserts exactly one of
   identical    the page was already fine: nothing is applied and the output is the same.
 
 Which cases are in which group is decided by measurement (scripts of this phase), not by hope: pale scans, blur and
-sensor noise are "not worse" because the engine already reads them; sideways, upside-down, crooked, speckled and
-very faded pages are "improves". Marked ocr_engine (slow: the Docker image is linux/amd64 and emulated on Apple
+sensor noise are "not worse" because the engine already reads them; sideways, upside-down, speckled and very faded
+pages are "improves". Crooked pages were "improves" until the parser learned to follow the row tilt; they are now read
+completely either way, and preprocessing still straightens them. Marked ocr_engine (slow: the Docker image is linux/amd64 and emulated on Apple
 Silicon); run only these with `-m ocr_engine`, leave them out with `-m "not ocr_engine"`.
 """
 import time
@@ -77,6 +78,22 @@ def operations(result):
     return result["on"].metadata["preprocessing"]["operations"]
 
 
+# --- photographed pages: row tilt -----------------------------------------------------------------------------------
+
+def test_a_photographed_page_with_keystone_tilt_keeps_every_usn_with_its_own_row(engine):
+    """Rows rise 1.6 degrees at the top of the page and 0.6 at the bottom, as on a phone photo. That is more than half a
+    line height across the table, so grouping text by plain height splits or mis-pairs rows; the parser follows the
+    measured tilt instead. Checked with preprocessing off (the parser alone) and on (production): every printed USN is
+    read with its own name and points, and no row has a structure problem."""
+    dense = dfx.page(row_h=36)                    # printed as densely as the real list: pitch close to text height
+    r = compare(engine, "keystone tilt 1.6/0.6 (photo)", dfx.png(dfx.keystone(dense, 1.6, 0.6)))
+    perfect = {"rows": len(S), "usn": len(S), "name": len(S), "points": len(S)}
+    for side in ("off", "on"):
+        assert r[f"{side}_score"] == perfect, (side, r[f"{side}_score"])
+        assert not [row.structure_issue for row in r[side].rows if row.structure_issue]
+    assert r["off"].metadata["row_tilt_degrees"]["1"]                     # the tilt was measured and followed
+
+
 # --- strict improvements --------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name, make, expect_op", [
@@ -93,10 +110,12 @@ def test_sideways_and_upside_down_pages_become_readable(engine, page, name, make
 
 
 @pytest.mark.parametrize("angle", [2.0, -3.0])
-def test_a_crooked_page_becomes_readable(engine, page, angle):
+def test_a_crooked_page_is_straightened_and_read_completely(engine, page, angle):
+    """Preprocessing straightens the page. Since the parser follows the row tilt (app/ocr/table.py), the crooked page
+    is also read completely without preprocessing, so this case is "not worse" rather than "improves"."""
     r = compare(engine, f"skewed {angle}", dfx.png(dfx.skewed(page, angle)))
-    assert total(r["on_score"]) > total(r["off_score"])
-    assert r["on_score"] == {"rows": 13, "usn": 13, "name": 13, "points": 13}
+    assert total(r["on_score"]) >= total(r["off_score"])
+    assert r["on_score"] == r["off_score"] == {"rows": 13, "usn": 13, "name": 13, "points": 13}
     assert operations(r) == ["deskew"]
     assert r["on"].metadata["preprocessing"]["pages"][0]["skew_degrees"] == pytest.approx(-angle, abs=0.3)
 

@@ -92,7 +92,7 @@ def test_me_reports_each_roles_associations(client, email, role, extra):
 def test_wrong_password_is_rejected_and_audited_against_the_account(client, db):
     start = last_audit_id(db)
     r = login(client, DEAN, "not-the-password")
-    assert r.status_code == 401 and r.json()["detail"] == "Invalid email or password"
+    assert r.status_code == 401 and r.json()["detail"] == "Invalid email/USN or password"
     [entry] = audit_rows(db, start)
     assert (entry.action, entry.user_email, entry.new_values) == ("LOGIN_FAILED", DEAN, {"reason": "wrong_password"})
 
@@ -101,7 +101,7 @@ def test_unknown_email_gets_the_same_answer_and_is_not_written_to_the_audit_log(
     start = last_audit_id(db)
     typed = "my-secret-password-typed-in-the-email-box"
     r = login(client, typed, PW)
-    assert r.status_code == 401 and r.json()["detail"] == "Invalid email or password"
+    assert r.status_code == 401 and r.json()["detail"] == "Invalid email/USN or password"
     [entry] = audit_rows(db, start)
     assert entry.action == "LOGIN_FAILED" and entry.user_email is None
     assert entry.new_values == {"reason": "unknown_account"} and typed not in str(entry.new_values)

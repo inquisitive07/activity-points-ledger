@@ -21,6 +21,15 @@ Record states (review only while the batch is in REVIEW):
 After every action the batch's open records are re-validated, because one record's change can settle or create a
 duplicate on another. Status changes caused that way are listed in the action's audit entry.
 
+Bulk confirmation (bulk_preview, bulk_confirm) is the per-record confirm applied to a Dean-chosen set at once: the
+preview only reads; the confirm accepts exactly the previewed records, only if every one of them is still VALID after
+re-validation under the batch lock (otherwise nothing is confirmed), and audits every record. EXCEPTION records are
+never bulk-confirmed: each needs its own decision.
+
+Event/club association (_association): the Dean's choice at batch creation, stored in
+extracted_metadata["association"]. The awarded event is always DOCUMENT.event_id; a manually entered event name is
+a reference only, and such a list can never be confirmed or committed (it has no event tag).
+
 Only commit_batch writes to point_ledger and point_request, and only from CONFIRMED records of a fully reviewed
 batch. Extraction and review never award points.
 """
@@ -33,11 +42,12 @@ from sqlalchemy.orm import Session
 
 from app.audit import audit, snapshot
 from app.config import settings
-from app.models import (AuditLog, Document, DocumentStatus, DocumentType, Event, EventStatus, LedgerSourceType,
+from app.models import (AuditLog, Club, Document, DocumentStatus, DocumentType, Event, EventStatus, LedgerSourceType,
                         LedgerStatus, OcrBatch, OcrBatchStatus, OcrRecord, PointLedger, PointLedgerDocument,
                         PointRequest, RequestType, Role, Student, UserAccount, ValidationStatus)
 from app.ocr.pipeline import BATCH_FIELDS
-from app.ocr.validation import (MAX_POINTS, OPEN, batch_warnings, normalize_usn, reason_problem,
+from app.ocr.validation import (IDENTITY_ISSUES, MAX_POINTS, OPEN, batch_warnings, confirm_mode, issue_codes, issue_details,
+                                normalize_usn, override_reason_problem, reason_groups, reason_problem,
                                 unacknowledged_warnings, validate_records)
 from app.permissions import not_found
 from app.services import documents as docs
@@ -61,7 +71,39 @@ def _require_dean(user: UserAccount):
 
 # --- batches ----------------------------------------------------------------------------------------------------
 
-def _new_batch(db: Session, user: UserAccount, document_id: int, metadata: dict | None) -> OcrBatch:
+def _association(db: Session, user: UserAccount, doc: Document, requested: dict | None,
+                 inherited: dict | None) -> dict | None:
+    """The event/club association to store on a new batch. A batch without a requested association keeps the one of
+    the document's previous batch (a re-run or retry is the same signed list). Never creates an EVENT or CLUB."""
+    if requested is None:
+        return inherited
+    event = db.get(Event, doc.event_id) if doc.event_id is not None else None
+    if requested["event_mode"] == "EXISTING" and event is None:
+        raise HTTPException(422, "This signed list is not tagged to an event. Upload it for an existing event, or "
+                                 "enter the event name manually")
+    if requested["event_mode"] == "MANUAL" and event is not None:
+        raise HTTPException(422, f"This signed list is tagged to the event '{event.event_name}'; a manual event name "
+                                 f"can be given only for a list uploaded without an event")
+    club = None
+    if requested["club_mode"] == "EXISTING":
+        club = db.get(Club, requested["club_id"])
+        if club is None:
+            raise not_found("Club")
+    if event is not None and event.club_id is not None and (
+            requested["club_mode"] == "MANUAL" or (club is not None and club.club_id != event.club_id)):
+        owner = db.get(Club, event.club_id).club_name
+        raise HTTPException(422, f"'{event.event_name}' is a {owner} event: its club comes from the event record and "
+                                 f"cannot be changed here")
+    return {"event_mode": requested["event_mode"],
+            "manual_event_name": requested.get("manual_event_name") if requested["event_mode"] == "MANUAL" else None,
+            "club_mode": requested["club_mode"], "club_id": club.club_id if club else None,
+            "club_name": club.club_name if club else None,
+            "manual_club_name": requested.get("manual_club_name") if requested["club_mode"] == "MANUAL" else None,
+            "set_by": user.email, "set_at": _now().isoformat()}
+
+
+def _new_batch(db: Session, user: UserAccount, document_id: int, metadata: dict | None,
+               association: dict | None = None) -> OcrBatch:
     # FOR UPDATE on the document serialises batch creation for one document (and waits for a concurrent delete).
     doc = docs.get_visible(db, user, document_id, lock="update")
     if doc.document_type != DocumentType.SIGNED_POINT_LIST:
@@ -72,18 +114,24 @@ def _new_batch(db: Session, user: UserAccount, document_id: int, metadata: dict 
                                                             OcrBatch.status.in_(IN_FLIGHT)))
     if running is not None:
         raise HTTPException(409, f"OCR batch {running} for this document is still running; wait for it to finish")
+    previous = db.scalar(select(OcrBatch.extracted_metadata).where(OcrBatch.document_id == doc.document_id)
+                         .order_by(OcrBatch.ocr_batch_id.desc()).limit(1))
+    assoc = _association(db, user, doc, association, (previous or {}).get("association"))
+    meta = {**(metadata or {}), **({"association": assoc} if assoc else {})}
     batch = OcrBatch(document_id=doc.document_id, started_by=user.email, status=OcrBatchStatus.QUEUED,
-                     started_at=_now(), extracted_metadata=metadata)
+                     started_at=_now(), extracted_metadata=meta or None)
     db.add(batch)
     db.flush()
     return batch
 
 
-def create_batch(db: Session, user: UserAccount, document_id: int, request: Request | None = None) -> OcrBatch:
+def create_batch(db: Session, user: UserAccount, document_id: int, request: Request | None = None,
+                 association: dict | None = None) -> OcrBatch:
     _require_dean(user)
-    batch = _new_batch(db, user, document_id, None)
+    batch = _new_batch(db, user, document_id, None, association)
     audit(db, user.email, "OCR_BATCH_CREATED", "ocr_batch", batch.ocr_batch_id,
-          new_values=snapshot(batch, *BATCH_FIELDS), request=request)
+          new_values={**snapshot(batch, *BATCH_FIELDS),
+                      "association": (batch.extracted_metadata or {}).get("association")}, request=request)
     return batch
 
 
@@ -103,8 +151,17 @@ def retry_batch(db: Session, user: UserAccount, batch_id: int, request: Request 
     batch = _new_batch(db, user, failed.document_id, {"retry_of_batch_id": failed.ocr_batch_id})
     audit(db, user.email, "OCR_BATCH_RETRIED", "ocr_batch", batch.ocr_batch_id,
           new_values={**snapshot(batch, *BATCH_FIELDS), "retry_of_batch_id": failed.ocr_batch_id,
-                      "failed_error_message": failed.error_message}, request=request)
+                      "failed_error_message": failed.error_message,
+                      "association": (batch.extracted_metadata or {}).get("association")}, request=request)
     return batch
+
+
+def _page_progress_at(batch: OcrBatch) -> datetime | None:
+    stamp = ((batch.extracted_metadata or {}).get("progress") or {}).get("updated_at")
+    try:
+        return datetime.fromisoformat(stamp) if stamp else None
+    except (TypeError, ValueError):
+        return None
 
 
 STALLED_MESSAGE = ("Processing did not finish (the background run was lost, for example because the API was "
@@ -122,11 +179,12 @@ def mark_failed(db: Session, user: UserAccount, batch_id: int, request: Request 
     if batch.status not in IN_FLIGHT:
         raise HTTPException(409, f"Batch {batch_id} is {batch.status}; only a QUEUED or PROCESSING batch can be "
                                  f"marked failed")
-    # Progress = when processing started (its audit entry), else when the batch was queued.
+    # Progress = the last page the run finished (pipeline._progress_writer), else when processing started (its audit
+    # entry), else when the batch was queued. A long document that is still reading pages is never "stale".
     processing_since = db.scalar(select(func.max(AuditLog.created_at)).where(
         AuditLog.entity_type == "ocr_batch", AuditLog.entity_id == batch_id,
         AuditLog.action == "OCR_BATCH_PROCESSING"))
-    last_progress = max(filter(None, (batch.started_at, processing_since)))
+    last_progress = max(filter(None, (batch.started_at, processing_since, _page_progress_at(batch))))
     stale_after = timedelta(minutes=settings.ocr_stale_minutes)
     if _now() - last_progress < stale_after:
         raise HTTPException(409, f"Batch {batch_id} is {batch.status} and may still be running; it can be marked "
@@ -270,38 +328,88 @@ def correct(db: Session, user: UserAccount, record_id: int, changes: dict,
     return record
 
 
-def confirm(db: Session, user: UserAccount, record_id: int, comment: str | None,
-            request: Request | None = None) -> OcrRecord:
-    """Accept the record as a candidate award for the CP5 commit. The Dean may confirm over warnings (name mismatch,
-    low confidence); the messages stay on the record as the review history. A batch-level event/club warning must
-    have been acknowledged first (require_event_acknowledged). Not an award."""
+RESOLVE_HINT = {c: "Select the matched student (Edit) if you can identify them"
+                for c in ("MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE")}
+RESOLVE_HINT.update({"MISSING_POINTS": "Enter the points (Edit)", "INVALID_POINTS": "Enter the points (Edit)",
+                     "DUPLICATE_ROW": "Dismiss or correct the other row of this student first",
+                     "POSSIBLE_DUPLICATE_AWARD": "Dismiss this record or handle it as a correction request"})
+
+
+def confirm(db: Session, user: UserAccount, record_id: int, comment: str | None, request: Request | None = None,
+            override: bool = False, acknowledged_warnings: list[str] | None = None) -> OcrRecord:
+    """Accept the record as a candidate award for the CP5 commit. Not an award.
+
+    The record is re-validated first (under the batch lock), so the decision rests on its current problems:
+      * no problem (VALID)                      -> confirmed normally; override must not be requested.
+      * only overridable warnings               -> confirmed only as an explicit Dean override: override=True, the
+        (validation.OVERRIDABLE_ISSUES)            acknowledged warnings equal to the record's current warnings, and a
+                                                   meaningful reason (comment). The override is audited.
+      * any blocking issue (BLOCKING_ISSUES)    -> refused: resolve it first (select the student, correct the points,
+                                                   dismiss the duplicate). No override can bypass it.
+    A batch-level event/club warning must have been acknowledged first (require_event_acknowledged)."""
     _require_dean(user)
     record, batch = _reviewable(db, record_id)
     _require_open(record, "confirm")
     event = _event_of(db, batch)
-    if record.matched_student_usn is None:
-        raise HTTPException(422, "Select the matched student before confirming this record")
-    if record.extracted_points is None:
-        raise HTTPException(422, "Enter the points before confirming this record")
     if event is None:
         raise HTTPException(422, "The signed list is not tagged to an event, so no record of it can be confirmed")
     require_event_acknowledged(db, batch)
-    if active_award(db, record.matched_student_usn, event.event_id):
+    revalidated = _revalidate(db, batch, exclude=record.ocr_record_id)
+    extra = _confirm_decision(db, user, record, batch, event, override, acknowledged_warnings, comment)
+    old = snapshot(record, *RECORD_FIELDS)
+    record.validation_status = V.CONFIRMED
+    db.flush()
+    others = revalidated + _revalidate(db, batch, record.ocr_record_id)
+    _audit_review(db, user, "OCR_RECORD_CONFIRMED", record, old, others, request, comment=comment, **extra)
+    return record
+
+
+def _confirm_decision(db: Session, user: UserAccount, record: OcrRecord, batch: OcrBatch, event: Event,
+                      override: bool, acknowledged_warnings: list[str] | None, reason: str | None,
+                      how: str = "override") -> dict:
+    """Every check that decides whether one (re-validated, locked) record may be confirmed now, shared by the single
+    and the bulk confirmation. Raises the HTTP error of the first failed check; otherwise returns the extra audit
+    fields ({} for a normal confirmation, the override details for an override)."""
+    if record.validation_status not in OPEN:
+        raise HTTPException(409, f"Record is {record.validation_status}; reopen it before you confirm it")
+    codes = issue_codes(record.validation_message)
+    mode, blocking = confirm_mode(record.validation_status, codes)
+    if record.matched_student_usn is not None and active_award(db, record.matched_student_usn, event.event_id):
         raise HTTPException(409, f"{record.matched_student_usn} already has an ACTIVE award for "
                                  f"'{event.event_name}'; a bulk commit never replaces it. Dismiss this record or "
                                  f"handle it as a correction request")
+    if mode == "BLOCKED":
+        detail = "; ".join(d["message"] for d in issue_details(record.validation_message) if d["code"] in blocking)
+        todo = list(dict.fromkeys(RESOLVE_HINT.get(c, "Edit the record or dismiss it") for c in blocking))
+        raise HTTPException(422, f"This record cannot be confirmed until it is resolved ({', '.join(blocking)}): "
+                                 f"{detail}. {'. '.join(todo)}. These issues cannot be overridden")
+    if record.matched_student_usn is None:          # implied by the checks above; never rest on it
+        raise HTTPException(422, "Select the matched student before confirming this record")
+    if record.extracted_points is None:
+        raise HTTPException(422, "Enter the points before confirming this record")
     if db.scalar(select(exists().where(OcrRecord.ocr_batch_id == batch.ocr_batch_id,
                                        OcrRecord.ocr_record_id != record.ocr_record_id,
                                        OcrRecord.matched_student_usn == record.matched_student_usn,
                                        OcrRecord.validation_status == V.CONFIRMED))):
         raise HTTPException(409, f"Another record of this batch is already confirmed for "
                                  f"{record.matched_student_usn}")
-    old = snapshot(record, *RECORD_FIELDS)
-    record.validation_status = V.CONFIRMED
-    db.flush()
-    others = _revalidate(db, batch, record.ocr_record_id)
-    _audit_review(db, user, "OCR_RECORD_CONFIRMED", record, old, others, request, comment=comment)
-    return record
+    if mode == "NORMAL":
+        if override:
+            raise HTTPException(422, "This record has no warnings; confirm it normally, without an override")
+        return {}
+    if not override:
+        raise HTTPException(422, f"This record has warnings ({', '.join(codes)}). Review them and confirm with "
+                                 f"an override, giving a reason")
+    if sorted(set(acknowledged_warnings or [])) != sorted(codes):
+        raise HTTPException(409, f"The record's warnings are now {', '.join(codes)}, which is not what was "
+                                 f"acknowledged; review the record again")
+    problem = override_reason_problem(reason)
+    if problem:
+        raise HTTPException(422, problem)
+    # Codes and the reason only: the warning sentences (which quote names) stay on the record itself.
+    return {"confirmed_with": how,
+            "override": {"warnings_overridden": codes, "reason": " ".join(reason.split()),
+                         "acknowledged_by": user.email}}
 
 
 def dismiss(db: Session, user: UserAccount, record_id: int, comment: str | None,
@@ -333,13 +441,8 @@ def reopen(db: Session, user: UserAccount, record_id: int, comment: str | None,
     return record
 
 
-def confirm_valid(db: Session, user: UserAccount, batch_id: int, comment: str | None,
-                  request: Request | None = None) -> list[OcrRecord]:
-    """Confirm every record that is VALID now, in one transaction (the Dean's "accept all clean rows"). The batch's
-    open records are re-validated first, under the batch lock, so a record that stopped being valid in the meantime
-    (for example an individual approval has just awarded that student) stays open. EXCEPTION records are never
-    confirmed here: each one needs its own decision. Each confirmation gets its own audit entry. Not an award."""
-    _require_dean(user)
+def _open_for_confirmation(db: Session, batch_id: int) -> tuple[OcrBatch, Event]:
+    """The batch, locked, after the checks every multi-record confirmation shares."""
     batch = db.scalar(select(OcrBatch).where(OcrBatch.ocr_batch_id == batch_id).with_for_update())
     if batch is None:
         raise not_found("OCR batch")
@@ -350,28 +453,208 @@ def confirm_valid(db: Session, user: UserAccount, batch_id: int, comment: str | 
     if event is None:
         raise HTTPException(422, "The signed list is not tagged to an event, so no record of it can be confirmed")
     require_event_acknowledged(db, batch)
-    revalidated = _revalidate(db, batch, exclude=0)
-    valid = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch_id,
-                                                    OcrRecord.validation_status == V.VALID)
-                            .order_by(OcrRecord.page_number, OcrRecord.row_number, OcrRecord.ocr_record_id)
-                            .with_for_update()))
-    for record in valid:
+    return batch, event
+
+
+def _confirm_records(db: Session, user: UserAccount, batch: OcrBatch, records: list[OcrRecord], comment: str | None,
+                     how: str, request: Request | None) -> None:
+    """Confirm VALID records one by one, each with its own audit entry, then make sure nothing else changed."""
+    for record in records:
         # VALID already implies all of this; checked again because confirmation must never rest on stale state.
-        if event is None or record.matched_student_usn is None or record.extracted_points is None:
+        if record.validation_status != V.VALID or record.matched_student_usn is None \
+                or record.extracted_points is None:
             raise HTTPException(409, f"Record {record.ocr_record_id} cannot be confirmed; nothing was confirmed")
         old = snapshot(record, *RECORD_FIELDS)
         record.validation_status = V.CONFIRMED
         db.flush()
         _audit_review(db, user, "OCR_RECORD_CONFIRMED", record, old, None, request, comment=comment,
-                      confirmed_with="confirm-valid")
-    others = _revalidate(db, batch, exclude=0)
-    if others:              # confirming VALID rows cannot change other rows; refuse rather than hide it if it did
-        raise HTTPException(409, "Confirming the valid records changed other records; nothing was confirmed. "
+                      confirmed_with=how)
+    if _revalidate(db, batch, exclude=0):   # confirming VALID rows cannot change other rows; refuse rather than hide it
+        raise HTTPException(409, "Confirming these records changed other records; nothing was confirmed. "
                                  "Reload the batch and review it again")
+
+
+def confirm_valid(db: Session, user: UserAccount, batch_id: int, comment: str | None,
+                  request: Request | None = None) -> list[OcrRecord]:
+    """Confirm every record that is VALID now, in one transaction (the Dean's "accept all clean rows"). The batch's
+    open records are re-validated first, under the batch lock, so a record that stopped being valid in the meantime
+    (for example an individual approval has just awarded that student) stays open. EXCEPTION records are never
+    confirmed here: each one needs its own decision. Each confirmation gets its own audit entry. Not an award."""
+    _require_dean(user)
+    batch, _ = _open_for_confirmation(db, batch_id)
+    revalidated = _revalidate(db, batch, exclude=0)
+    valid = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch_id,
+                                                    OcrRecord.validation_status == V.VALID)
+                            .order_by(OcrRecord.page_number, OcrRecord.row_number, OcrRecord.ocr_record_id)
+                            .with_for_update()))
+    _confirm_records(db, user, batch, valid, comment, "confirm-valid", request)
     audit(db, user.email, "OCR_BATCH_VALID_CONFIRMED", "ocr_batch", batch_id,
           new_values={"confirmed_record_ids": [r.ocr_record_id for r in valid], "comment": comment,
                       "revalidated_records": revalidated}, request=request)
     return valid
+
+
+# --- bulk review of selected records ----------------------------------------------------------------------------
+
+def _not_eligible(record: OcrRecord) -> dict:
+    """Why a selected record cannot be bulk-confirmed: {groups, reasons: [{code, message}]}."""
+    if record.validation_status == V.CONFIRMED:
+        return {"groups": ["ALREADY_CONFIRMED"], "reasons": [{"code": "ALREADY_CONFIRMED",
+                                                              "message": "Already confirmed"}]}
+    if record.validation_status == V.DISMISSED:
+        return {"groups": ["DISMISSED"], "reasons": [{"code": "DISMISSED",
+                                                      "message": "Dismissed; reopen it to review it again"}]}
+    details = issue_details(record.validation_message) or [{"code": "OTHER", "message": "Needs individual review"}]
+    return {"groups": reason_groups(issue_codes(record.validation_message)) or ["OTHER"], "reasons": details}
+
+
+def _record_summary(r: OcrRecord) -> dict:
+    return {"ocr_record_id": r.ocr_record_id, "page_number": r.page_number, "row_number": r.row_number,
+            "extracted_usn": r.extracted_usn, "matched_student_usn": r.matched_student_usn,
+            "extracted_name": r.extracted_name, "extracted_points": r.extracted_points,
+            "validation_status": r.validation_status}
+
+
+def _batch_blocker(db: Session, batch: OcrBatch) -> str | None:
+    if batch.status != OcrBatchStatus.REVIEW:
+        return f"Batch {batch.ocr_batch_id} is {batch.status}; records can be confirmed only while it is in REVIEW"
+    if _event_of(db, batch) is None:
+        return "The signed list is not tagged to an event record, so no record of it can be confirmed"
+    if unacknowledged_warnings(batch.extracted_metadata, _doc_event_id(db, batch)):
+        return "Acknowledge the batch event warning (with a reason) before confirming records"
+    return None
+
+
+def bulk_preview(db: Session, user: UserAccount, batch_id: int, record_ids: list[int]) -> dict:
+    """Classify the selected records for bulk confirmation. Read-only: writes nothing and audits nothing.
+
+    Each selected record lands in exactly one category (the same rule as the single confirmation, confirm_mode):
+      eligible            NORMAL: no problem; confirmed normally.
+      override_required   OVERRIDE: only reviewable warnings; confirmed only if the Dean overrides them with a reason.
+      IDENTITY            BLOCKED by a missing/invalid/unknown/unconfident USN: select the student (Edit) or dismiss.
+      INTEGRITY           BLOCKED by points, a duplicate row, an existing award or an unknown problem: correct it.
+      UNAVAILABLE         already confirmed or dismissed, or not in this batch.
+      PAUSED              the batch cannot be confirmed yet (event warning not acknowledged, or no event record).
+    The last four are listed in `excluded` with their category and reasons; nothing is silently dropped."""
+    _require_dean(user)
+    batch = db.get(OcrBatch, batch_id)
+    if batch is None:
+        raise not_found("OCR batch")
+    records = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch_id,
+                                                      OcrRecord.ocr_record_id.in_(record_ids))
+                              .order_by(OcrRecord.page_number, OcrRecord.row_number, OcrRecord.ocr_record_id)))
+    blocker = _batch_blocker(db, batch)
+    eligible, override_required, excluded = [], [], []
+    summary = {"eligible": 0, "override_required": 0, "IDENTITY": 0, "INTEGRITY": 0, "UNAVAILABLE": 0, "PAUSED": 0}
+
+    def exclude(entry: dict, category: str, why: dict):
+        excluded.append({**entry, "category": category, **why})
+        summary[category] += 1
+        for g in why["groups"]:
+            summary[g] = summary.get(g, 0) + 1
+
+    for r in records:
+        codes = issue_codes(r.validation_message)
+        mode, blocking = confirm_mode(r.validation_status, codes)
+        entry = {**_record_summary(r), "confirm_mode": mode}
+        if mode == "DECIDED":
+            exclude(entry, "UNAVAILABLE", _not_eligible(r))
+        elif blocker:
+            exclude(entry, "PAUSED", {"groups": ["BATCH_BLOCKED"],
+                                      "reasons": [{"code": "BATCH_BLOCKED", "message": blocker}]})
+        elif mode == "BLOCKED":
+            category = "IDENTITY" if any(c in IDENTITY_ISSUES for c in blocking) else "INTEGRITY"
+            reasons = [d for d in issue_details(r.validation_message) if d["code"] in blocking]
+            exclude(entry, category, {"groups": reason_groups(blocking) or ["OTHER"],
+                                      "reasons": reasons or [{"code": "OTHER", "message": "Needs individual review"}]})
+        elif mode == "OVERRIDE":
+            override_required.append({**entry, "warnings": issue_details(r.validation_message), "issues": codes})
+            summary["override_required"] += 1
+        else:
+            eligible.append(entry)
+            summary["eligible"] += 1
+    found = {r.ocr_record_id for r in records}
+    for rid in record_ids:
+        if rid not in found:
+            exclude({"ocr_record_id": rid}, "UNAVAILABLE",
+                    {"groups": ["NOT_IN_BATCH"],
+                     "reasons": [{"code": "NOT_IN_BATCH", "message": f"Record {rid} is not in this batch"}]})
+    return {"ocr_batch_id": batch_id, "total_selected": len(record_ids), "batch_blocker": blocker,
+            "eligible": eligible, "override_required": override_required, "excluded": excluded, "summary": summary}
+
+
+def bulk_confirm(db: Session, user: UserAccount, batch_id: int, record_ids: list[int], comment: str | None,
+                 request: Request | None = None, override_record_ids: list[int] | None = None,
+                 acknowledged_warnings: dict[int, list[str]] | None = None,
+                 override_reason: str | None = None) -> list[OcrRecord]:
+    """Confirm exactly the records the Dean accepted in the bulk preview, all or nothing.
+
+    record_ids           every record to confirm (normal ones and overridden ones).
+    override_record_ids  the subset the Dean explicitly overrides; each needs its acknowledged warning codes (equal to
+                         its current warnings) in acknowledged_warnings, and one shared override_reason covers them.
+    The batch is re-validated under its lock, then every record goes through the same checks as a single confirmation
+    (_confirm_decision). If any record fails, nothing is confirmed and every failure is listed (409/422): an
+    unexpected subset is never confirmed. Each record gets its own OCR_RECORD_CONFIRMED audit entry
+    (confirmed_with "bulk-confirm" or "bulk-override" with the override details), and the batch one entry listing
+    both. Not an award: only the commit writes the ledger."""
+    _require_dean(user)
+    overrides = list(dict.fromkeys(override_record_ids or []))
+    stray = [rid for rid in overrides if rid not in set(record_ids)]
+    if stray:
+        raise HTTPException(422, f"Record(s) {', '.join(f'#{m}' for m in stray)} are marked for override but not "
+                                 f"selected; nothing was confirmed")
+    if overrides:
+        problem = override_reason_problem(override_reason)
+        if problem:
+            raise HTTPException(422, problem)
+    batch, event = _open_for_confirmation(db, batch_id)
+    revalidated = _revalidate(db, batch, exclude=0)
+    records = list(db.scalars(select(OcrRecord).where(OcrRecord.ocr_batch_id == batch_id,
+                                                      OcrRecord.ocr_record_id.in_(record_ids))
+                              .order_by(OcrRecord.page_number, OcrRecord.row_number, OcrRecord.ocr_record_id)
+                              .with_for_update()))
+    missing = sorted(set(record_ids) - {r.ocr_record_id for r in records})
+    if missing:
+        raise HTTPException(422, f"Record(s) {', '.join(f'#{m}' for m in missing)} are not in batch {batch_id}; "
+                                 f"nothing was confirmed")
+
+    # Decide every record before writing any of them.
+    acknowledged = acknowledged_warnings or {}
+    decisions, failures, students = [], [], {}
+    for r in records:
+        is_override = r.ocr_record_id in overrides
+        try:
+            extra = _confirm_decision(db, user, r, batch, event, is_override, acknowledged.get(r.ocr_record_id),
+                                      override_reason if is_override else None, how="bulk-override")
+        except HTTPException as e:
+            failures.append((e.status_code, f"#{r.ocr_record_id}: {e.detail}"))
+            continue
+        usn = r.matched_student_usn
+        if usn in students:          # two selected rows of one student: validation flags this; never rest on it
+            failures.append((409, f"#{r.ocr_record_id}: {usn} is also selected in record #{students[usn]}"))
+            continue
+        students[usn] = r.ocr_record_id
+        decisions.append((r, extra or {"confirmed_with": "bulk-confirm"}))
+    if failures:                    # the selection no longer matches the records: a conflict, whatever the reason
+        listed = "; ".join(m for _, m in failures[:5]) + (" ..." if len(failures) > 5 else "")
+        raise HTTPException(409, f"{len(failures)} of the selected records are no longer eligible for this "
+                                 f"confirmation ({listed}); nothing was confirmed. Preview the selection again")
+
+    for r, extra in decisions:
+        old = snapshot(r, *RECORD_FIELDS)
+        r.validation_status = V.CONFIRMED
+        db.flush()
+        _audit_review(db, user, "OCR_RECORD_CONFIRMED", r, old, None, request, comment=comment, **extra)
+    if _revalidate(db, batch, exclude=0):   # confirming checked rows cannot change other rows; refuse rather than hide
+        raise HTTPException(409, "Confirming these records changed other records; nothing was confirmed. "
+                                 "Reload the batch and review it again")
+    overridden = [r.ocr_record_id for r, extra in decisions if extra.get("confirmed_with") == "bulk-override"]
+    audit(db, user.email, "OCR_BATCH_BULK_CONFIRMED", "ocr_batch", batch_id,
+          new_values={"confirmed_record_ids": [r.ocr_record_id for r, _ in decisions],
+                      "overridden_record_ids": overridden,
+                      "override_reason": " ".join(override_reason.split()) if overridden else None,
+                      "comment": comment, "revalidated_records": revalidated}, request=request)
+    return records
 
 
 # --- ledger commit (CP5) ----------------------------------------------------------------------------------------

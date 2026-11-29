@@ -69,7 +69,14 @@ const LABELS = {
   MANUAL_CORRECTION: 'Correction',
   // OCR batches
   REVIEW: 'Awaiting review',
+  // OCR record review states: VALID means "no problem found, can be confirmed", never "OCR was right" or "awarded"
+  VALID: 'Ready to confirm',
+  EXCEPTION: 'Needs attention',
   // OCR issue codes (app/ocr/validation.py ISSUE_PREFIXES) whose generic label would be unclear
+  UNKNOWN_USN: 'Not a registered student',
+  INVALID_USN: 'Invalid USN format',
+  LOW_CONFIDENCE: 'Low OCR confidence',
+  DUPLICATE_ROW: 'Duplicate participant',
   UNMATCHED_LOW_CONFIDENCE: 'Low-confidence USN (not matched)',
   STUDENT_NOT_ACTIVE: 'Student not active',
   OTHER: 'Other issue',

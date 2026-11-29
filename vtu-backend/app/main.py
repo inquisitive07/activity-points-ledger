@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from app.bodylimit import BodySizeLimit
 from app.config import settings
 from app.db import get_db
-from app.routers import audit_log, auth, claims, documents, events, ledger, ocr, students
+from app.routers import (audit_log, auth, claims, departments, documents, events, ledger, ocr, student_import,
+                         students)
 
 if settings.jwt_secret == "change-me-in-production" or len(settings.jwt_secret) < 32:
     logging.getLogger("app").warning("JWT_SECRET is the default or shorter than 32 characters; "
@@ -24,7 +25,9 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list, allo
                    allow_headers=["Authorization", "Content-Type"],
                    expose_headers=["Content-Disposition"], max_age=600)
 app.include_router(auth.router)
+app.include_router(student_import.router)    # before /students/{usn}
 app.include_router(students.router)
+app.include_router(departments.router)
 app.include_router(events.router)
 app.include_router(claims.router)
 app.include_router(documents.router)

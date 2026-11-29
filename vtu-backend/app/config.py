@@ -27,14 +27,22 @@ class Settings(BaseSettings):
     # Browser origins allowed to call the API: comma-separated in the environment, e.g.
     # CORS_ORIGINS=https://ledger.example.edu. "*" is refused: only listed origins are allowed.
     cors_origins: str = DEV_CORS_ORIGINS
-    # A QUEUED or PROCESSING OCR batch with no result after this many minutes may be marked FAILED by the Dean
-    # (POST /ocr/batches/{id}/mark-failed), for example after the API process was restarted mid-run.
+    # A QUEUED or PROCESSING OCR batch with no progress (no page finished) for this many minutes may be marked FAILED by
+    # the Dean (POST /ocr/batches/{id}/mark-failed), for example after the API process was restarted mid-run.
     ocr_stale_minutes: int = 30
     # Page preprocessing in front of PaddleOCR (rotation, skew, contrast, noise; app/ocr/preprocess.py). OCR_PREPROCESS=false
     # reads documents exactly as the engine receives them. OCR_DEBUG_DIR, when set, keeps every page as decoded and as
     # processed there (PNG, owner-only directory) for inspection. Those images are student data: leave it unset in production.
     ocr_preprocess: bool = True
     ocr_debug_dir: str = ""
+    # Reference roster for the Dean's roster evaluation (app/ocr/roster.py): a CSV of usn,name,program_id,admission_year
+    # read into memory, never imported into the database. Student data: keep the file outside Git and readable only by
+    # the API user. Unset (the default) = no roster evaluation.
+    roster_csv_path: str = ""
+    roster_admission_year: int = 2024
+    # PROGRAM ID -> department mapping for the Dean's student import (app/services/student_import.py). Unset = the
+    # reviewable file app/data/program_departments.json, in which only entries marked "verified" are used.
+    student_import_mapping_path: str = ""
 
     @field_validator("cors_origins")
     @classmethod

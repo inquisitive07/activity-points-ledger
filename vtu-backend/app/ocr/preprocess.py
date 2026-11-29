@@ -95,15 +95,16 @@ def decode_image(data: bytes) -> "np.ndarray":
     return cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
-def render_pdf(data: bytes, config: Config = DEFAULT) -> list["np.ndarray"]:
-    """Every page as a BGR array. Pages of ordinary size are rendered at the engine's own scale (2.0), so a clean
-    A4 scan is read exactly as before; unusually small or large pages are rendered to about 1700 px on the long side."""
+def iter_pdf(data: bytes, config: Config = DEFAULT):
+    """Every page as a BGR array, rendered one at a time (a long list never has all its pages in memory at once).
+    Pages of ordinary size are rendered at the engine's own scale (2.0), so a clean A4 scan is read exactly as
+    before; unusually small or large pages are rendered to about 1700 px on the long side."""
     _need_cv()
     import pypdfium2 as pdfium
     doc = pdfium.PdfDocument(data)
-    pages = []
     try:
-        for page in doc:
+        for index in range(len(doc)):
+            page = doc[index]
             try:
                 width, height = page.get_size()
                 scale = config.pdf_scale
@@ -112,16 +113,38 @@ def render_pdf(data: bytes, config: Config = DEFAULT) -> list["np.ndarray"]:
                     scale = min(max(config.pdf_long_target / max(width, height), 0.1), 4.0)
                 bitmap = page.render(scale=scale)
                 arr = np.asarray(bitmap.to_numpy())
-                pages.append(cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR) if arr.shape[2] == 4 else arr.copy())
+                image = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR) if arr.shape[2] == 4 else arr.copy()
             finally:
                 page.close()
+            yield image
     finally:
         doc.close()
-    return pages
+
+
+def render_pdf(data: bytes, config: Config = DEFAULT) -> list["np.ndarray"]:
+    return list(iter_pdf(data, config))
+
+
+def page_count(data: bytes, mime_type: str) -> int:
+    if mime_type != "application/pdf":
+        return 1
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(data)
+    try:
+        return len(doc)
+    finally:
+        doc.close()
+
+
+def iter_pages(data: bytes, mime_type: str, config: Config = DEFAULT):
+    if mime_type == "application/pdf":
+        yield from iter_pdf(data, config)
+    else:
+        yield decode_image(data)
 
 
 def load_pages(data: bytes, mime_type: str, config: Config = DEFAULT) -> list["np.ndarray"]:
-    return render_pdf(data, config) if mime_type == "application/pdf" else [decode_image(data)]
+    return list(iter_pages(data, mime_type, config))
 
 
 # --- measurements -------------------------------------------------------------------------------------------------

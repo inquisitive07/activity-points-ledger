@@ -1,7 +1,7 @@
 """Test setup. Importing this file never connects to a database.
 
 Tests that need PostgreSQL use the `db_engine` / `db` fixtures. The first such test creates a throw-away database,
-<app database>_test (vtu_ledger_test), on the Docker server only, migrates it to v2_0001 and seeds it; it is dropped
+<app database>_test (vtu_ledger_test), on the Docker server only, migrates it to the v2 head and seeds it; it is dropped
 again when the session ends. The app database (vtu_ledger) is never created, dropped, migrated or seeded by tests.
 See tests/db_safety.py for the guards.
 """
@@ -67,7 +67,7 @@ def db_engine():
     from alembic.script import ScriptDirectory
 
     cfg = _alembic_config()
-    check_head(ScriptDirectory.from_config(cfg))      # only the v2_0001 baseline, never the old UUID history
+    check_head(ScriptDirectory.from_config(cfg))      # only the v2 history (baseline + approved successors), never the old UUID history
     engine = app.db.engine
     _admin_execute("DROP DATABASE IF EXISTS {db} WITH (FORCE)")
     _admin_execute("CREATE DATABASE {db}")

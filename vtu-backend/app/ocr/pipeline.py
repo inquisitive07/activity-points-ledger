@@ -3,7 +3,9 @@
 Runs after the request that created the batch has committed (a FastAPI background task) in its own session:
   1. claim the batch (row lock; only a QUEUED batch is claimed, so a batch is never processed twice) and commit
      PROCESSING, so the Dean can see that work has started;
-  2. read the file through the storage abstraction and run the extractor, outside any transaction (it is slow);
+  2. read the file through the storage abstraction and run the extractor, outside any transaction (it is slow).
+     After each page a short transaction records the progress on the batch (and stops the run if the batch is no
+     longer PROCESSING); nothing else is written until step 3;
   3. in one transaction: insert every OCR_RECORD, validate them, store the batch counts and metadata, set REVIEW,
      and write the audit entry. A failure rolls all of it back, so a batch never has a partial set of records;
   4. on any failure: FAILED with a message for the Dean (internal details go to the server log only).
@@ -72,7 +74,7 @@ def process_batch(batch_id: int, open_session, extractor: Extractor, storage: St
                     data = f.read()
             except Exception as exc:
                 raise ExtractionError("The stored file of this document could not be read.") from exc
-            extraction = extractor.extract(data, doc.mime_type)
+            extraction = extractor.extract(data, doc.mime_type, progress=_progress_writer(db, batch_id))
             if not extraction.rows:
                 raise ExtractionError("No participant rows were found in the document.")
             _store(db, batch_id, doc, extraction, extractor.name)
@@ -96,12 +98,38 @@ def _locked(db, batch_id: int) -> OcrBatch:
                      .execution_options(populate_existing=True))
 
 
+def _progress_writer(db, batch_id: int):
+    """The extractor's progress callback. After each page it records extracted_metadata["progress"] =
+    {pages_done, pages_total, updated_at} in its own short transaction on the locked batch row, so the Dean sees how
+    far a long list has got, and services/ocr.mark_failed measures staleness from the last page that finished. If
+    the batch is no longer PROCESSING (the Dean marked it FAILED), it raises NoLongerProcessing, which stops the
+    extraction instead of reading the rest of the document for a result that would be discarded.
+    Progress is operational state, not an important action, so it is not audited (PROCESSING and the result are)."""
+    def report(pages_done: int, pages_total: int | None) -> None:
+        try:
+            batch = _locked(db, batch_id)
+            if batch.status != OcrBatchStatus.PROCESSING:
+                db.rollback()
+                raise NoLongerProcessing(batch_id)
+            batch.extracted_metadata = {**(batch.extracted_metadata or {}),       # a new dict: JSONB is not tracked
+                                        "progress": {"pages_done": pages_done, "pages_total": pages_total,
+                                                     "updated_at": _now().isoformat()}}
+            db.commit()
+        except NoLongerProcessing:
+            raise
+        except Exception:                 # progress is informative only: a failed update never fails the batch
+            log.exception("Could not record the progress of OCR batch %s", batch_id)
+            db.rollback()
+    return report
+
+
 def _store(db, batch_id: int, doc: Document, extraction: Extraction, engine: str) -> None:
     batch = _locked(db, batch_id)
     if batch.status != OcrBatchStatus.PROCESSING:
         raise NoLongerProcessing(batch_id)
     event = db.get(Event, doc.event_id) if doc.event_id is not None else None
-    report, warnings = check_event(db, event, extraction.title_text)
+    report, warnings = check_event(db, event, extraction.title_text, extraction.metadata.get("title_lines"),
+                                   (batch.extracted_metadata or {}).get("association"))
 
     records = []
     for row in extraction.rows:

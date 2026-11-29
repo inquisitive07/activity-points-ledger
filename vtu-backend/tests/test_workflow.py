@@ -277,7 +277,7 @@ def test_submission_routing_and_audit(client, db, as_):
     assert [e.entity_id for e in entries] == [club.json()["request_id"], non_club.json()["request_id"],
                                               blood.json()["request_id"]]
     assert entries[0].new_values == {"usn": "1RV22CS001", "event_id": club.json()["event_id"],
-                                     "request_type": "NEW_ACTIVITY", "claimed_points": "10.00",
+                                     "claimed_event_name": None, "request_type": "NEW_ACTIVITY", "claimed_points": "10.00",
                                      "reason": "I took part in this event.", "submitted_by": AARAV,
                                      "correction_of_ledger_id": None, "status": "PENDING_CLUB"}
 

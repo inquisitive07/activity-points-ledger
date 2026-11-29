@@ -10,6 +10,7 @@ tests/fixtures/rvce_signed_list_lines.json is a real signed list (anonymised: na
 replaced, geometry, confidences and layout are the engine's own). It is checked in test_real_layout_fixture.
 """
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -351,3 +352,116 @@ def test_real_layout_fixture():
     # rows the engine itself flagged are still there, as exceptions for the Dean
     assert {r.usn for r in ex.rows if r.usn} >= set(expect["kept_as_read"])
     assert [r.row_number for r in ex.rows if r.page_number == 2] == list(range(1, expect["page2_rows"] + 1))
+
+
+def test_real_photo_tilt_keeps_every_row_together():
+    """Page 4 of the real list is a phone photo whose rows rise about 1.4 degrees to the right at the top (more than
+    half a line height across the table). Grouping by plain y used to put each serial number with the USN of the next
+    row (5 rows silently mis-paired, 3 rows split into fragments, 1 row without a serial). Every printed row must now
+    be one record with all four columns, and the serial numbers must run on without gaps or repeats."""
+    data, lines = _fixture()
+    ex = rows_from_lines(lines, data["pages"])
+    assert not [r for r in ex.rows if r.structure_issue]
+    serials = [int(r.raw["serial"].rstrip(".")) for r in ex.rows]
+    for page in sorted({r.page_number for r in ex.rows}):
+        on_page = [int(r.raw["serial"].rstrip(".")) for r in ex.rows if r.page_number == page]
+        assert on_page == list(range(on_page[0], on_page[0] + len(on_page))), page
+    assert len(serials) == len(set(serials))
+    low, high = ex.metadata["row_tilt_degrees"]["4"]
+    assert -1.6 < low < -1.1 and -0.9 < high < -0.3          # the tilt that was followed is recorded, per page
+    # only marks between the columns (no value) had low confidence, so no row is low-confidence because of them
+    assert sum(1 for r in ex.rows if r.confidence < 0.90) <= 1
+
+
+# --- row tilt and keystone ----------------------------------------------------------------------------------------
+
+def tilted(rows, slope, keystone=0.0, y0=220, pitch=28, height=27):
+    """An RVCE table photographed at an angle: each row rises `slope` px per px to the right (plus `keystone` more per
+    px further down the page), like a phone photo. Returns header + rows as text lines."""
+    lines = []
+    for i, values in enumerate([("Sl No", "Name", "USN", "Points")] + list(rows)):
+        y = y0 + pitch * i
+        s = slope + keystone * (y - y0)
+        for (role, x), text in zip(RVCE.items(), values):
+            dy = -s * (x - RVCE["serial"])
+            lines.append(TextLine(1, str(text), 0.99, (x, y + dy, x + WIDTH[role], y + dy + height)))
+    return lines
+
+
+TILT_ROWS = [(i, f"Student Number{i}", f"1RV23CS{i:03d}", "15") for i in range(1, 21)]
+
+
+@pytest.mark.parametrize("degrees, keystone", [(1.2, 0.0), (-1.3, 0.0), (2.0, 0.0), (1.4, -0.000025)])
+def test_tilted_rows_are_grouped_along_the_tilt(degrees, keystone):
+    """Rows that rise or fall more than half a line height across the table, with and without keystone."""
+    slope = math.tan(math.radians(degrees))
+    assert abs(slope) * (RVCE["points"] - RVCE["serial"]) > 27 / 2      # plain-y grouping cannot work here
+    ex = rows_from_lines(tilted(TILT_ROWS, slope, keystone), 1)
+    got = [(int(r.raw["serial"]), r.name, r.usn, r.points, r.structure_issue) for r in ex.rows]
+    assert got == [(s, n, u, p, None) for s, n, u, p in TILT_ROWS]
+    assert ex.metadata["row_tilt_degrees"]["1"]
+
+
+# What the real engine read from the generated low-quality scan of tests/test_ocr_engine.py (degraded_jpeg: fictional
+# students, shrunk, blurred, noisy, turned 0.8 degree): a noise speck between rows 3 and 4 was read as '3' (7 px tall).
+SPECK_PAGE = [
+    ("Cioud Computing Workshop - Coding Club - Activity Points List", 0.98, (30, 43, 586, 78)),
+    ("Name", 1.0, (102, 124, 160, 146)), ("USN", 1.0, (407, 118, 456, 145)), ("Points", 1.0, (593, 116, 655, 142)),
+    ("Sl No", 0.85, (30, 126, 100, 148)),
+    ("Neha Patil", 0.98, (106, 158, 196, 183)), ("1RV22CD033", 1.0, (409, 153, 528, 178)), ("10", 1.0, (595, 152, 624, 179)),
+    ("Ishita Rao", 0.98, (105, 194, 197, 220)), ("1RV22EC008", 1.0, (408, 187, 528, 217)), ("10", 1.0, (594, 186, 628, 215)),
+    ("Karthik Bhat", 1.0, (106, 229, 214, 256)), ("1RV23EI419", 0.98, (412, 226, 520, 251)), ("7.5", 1.0, (594, 224, 631, 252)),
+    ("1RV22CS001", 1.0, (411, 259, 526, 287)), ("15", 1.0, (595, 258, 627, 288)), ("3", 0.24, (607, 255, 618, 262)),
+    ("Aarav Sharma", 1.0, (105, 264, 228, 293)),
+    ("Diya Nair", 0.98, (105, 302, 190, 330)), ("1RV22IS014", 0.99, (411, 296, 522, 324)), ("5", 1.0, (597, 298, 618, 322)),
+    ("Shyamal Laxman Hanabar", 0.97, (108, 335, 330, 365)), ("1RV23ME041", 1.0, (411, 331, 532, 360)),
+    ("15", 1.0, (596, 331, 629, 361)),
+    ("M.Tejeswar Reddy", 1.0, (109, 373, 273, 401)), ("1RV24CS066", 1.0, (413, 366, 529, 395)), ("10", 1.0, (597, 368, 627, 393)),
+    ("27/10/25", 0.95, (522, 420, 608, 452)), ("24.34", 1.0, (521, 456, 582, 485)),
+    ("Dean Student Affairs", 0.97, (464, 493, 643, 520)),
+]
+
+
+def test_a_speck_between_rows_never_anchors_a_row():
+    """Along the page's tilt the speck lies within half a line height of row 4. It must not start a row that row 4's
+    cells then join (which made '3' the points and pushed '15' into the name); it is rejected on its own."""
+    ex = rows_from_lines([TextLine(1, t, c, tuple(float(v) for v in b)) for t, c, b in SPECK_PAGE], 1)
+    assert ("1RV22CS001", "Aarav Sharma", "15") in [(r.usn, r.name, r.points) for r in ex.rows]
+    assert [(r.usn, r.points) for r in ex.rows] == [("1RV22CD033", "10"), ("1RV22EC008", "10"), ("1RV23EI419", "7.5"),
+                                                    ("1RV22CS001", "15"), ("1RV22IS014", "5"), ("1RV23ME041", "15"),
+                                                    ("1RV24CS066", "10")]
+    assert "3" in [u["text"] for u in ex.metadata["unparsed_lines"]]
+
+
+def test_a_level_page_is_grouped_exactly_as_before():
+    ex = rows_from_lines(header(RVCE) + rvce_rows(CLEAN), 1)
+    assert [r.usn for r in ex.rows] == [u for _, _, u, _ in CLEAN]
+    assert ex.metadata["row_tilt_degrees"] == {}               # nothing measured, nothing followed
+
+
+def test_too_few_rows_to_measure_a_tilt_are_grouped_by_height():
+    ex = rows_from_lines(tilted(TILT_ROWS[:3], math.tan(math.radians(0.5))), 1)
+    assert [r.usn for r in ex.rows] == [u for _, _, u, _ in TILT_ROWS[:3]]
+    assert ex.metadata["row_tilt_degrees"] == {}
+
+
+def test_a_tilt_never_changes_what_was_read():
+    """Following the tilt only decides which lines form a row: values, confidences and boxes are the engine's."""
+    lines = tilted(TILT_ROWS, math.tan(math.radians(1.2)))
+    ex = rows_from_lines(lines, 1)
+    raw_boxes = {tuple(round(v, 1) for v in l.box) for l in lines}
+    for r in ex.rows:
+        assert all(tuple(c["box"]) in raw_boxes for c in r.raw["cells"])
+        assert r.usn == r.raw["columns"]["usn"]
+
+
+def test_row_confidence_ignores_cells_that_give_no_value():
+    """A serial number or a mark between the columns (read with low confidence) does not lower the row's confidence;
+    its own confidence stays in raw_extraction."""
+    lines = header(RVCE) + rvce_rows(CLEAN[:3]) + table_row(RVCE, 340, serial=4, name="X Y", usn="1RV22CS010",
+                                                             points="15")
+    lines[-4] = cell("4", RVCE["serial"], 340, w=WIDTH["serial"], conf=0.52)
+    lines.append(cell("√", 545, 340, w=20, conf=0.31))            # a tick in the margin of the name column
+    row = rows_from_lines(lines, 1).rows[-1]
+    assert row.usn == "1RV22CS010" and row.confidence == 0.99
+    assert sorted(c["confidence"] for c in row.raw["cells"])[:2] == [0.31, 0.52]

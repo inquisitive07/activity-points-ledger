@@ -197,15 +197,46 @@ POST /documents/{id}/delete           uploader or Dean: soft delete (blocked whi
 4. GET  /ocr/batches/{id}/records?validation_status=EXCEPTION
 5. PATCH /ocr/records/{rid}                 {"matched_student_usn": "1RV22CS001", "extracted_name": "...",
                                              "extracted_points": 10}   (send only what changes)
-   POST  /ocr/records/{rid}/confirm | /dismiss | /reopen      optional {"comment": "..."}
+   POST  /ocr/records/{rid}/confirm | /dismiss | /reopen      optional {"comment": "..."}; confirm also takes override fields (below)
    POST  /ocr/batches/{id}/confirm-valid    confirm every record that is still VALID, in one step
+   POST  /ocr/batches/{id}/bulk-confirm/preview   {"record_ids": [...]}  read-only: eligible vs excluded (+ reasons)
+   POST  /ocr/batches/{id}/bulk-confirm           {"record_ids": <the previewed eligible ids>, "comment": "..."}
 6. POST /ocr/batches/{id}/commit            every record CONFIRMED or DISMISSED -> awards, all or nothing
 ```
 - Batch states: `QUEUED -> PROCESSING -> REVIEW -> COMMITTED`, or `FAILED`. `POST /ocr/batches/{id}/retry` retries a
   FAILED batch (as a new batch). `GET /ocr/batches?status=&document_id=` lists batches.
 - The event comes from the signed list's `event_id` tag (the mock's "resolve event & club" step). OCR's own
   event/club reading is reported in `extracted_metadata.event_check` and as `EVENT_MISMATCH` / `CLUB_MISMATCH` /
-  `UNMATCHED_EVENT` issues; nothing is created from OCR text.
+  `UNMATCHED_EVENT` / `PARTIAL_EVENT_MATCH` batch warnings; nothing is created from OCR text.
+- **Association.** `POST /ocr/batches` takes an optional `association`:
+  `{"event_mode": "EXISTING" | "MANUAL", "manual_event_name": "Rush Hours 6.0" (MANUAL only),
+  "club_mode": "UNSPECIFIED" | "EXISTING" | "MANUAL", "club_id": 3 (EXISTING only), "manual_club_name": "..." (MANUAL only)}`.
+  EXISTING needs a document tagged to an event; MANUAL needs an untagged one (422 otherwise). A club event's club always
+  comes from the event (422 for another club). Stored as `association` on the batch (`extracted_metadata.association`);
+  a re-run or retry without `association` keeps the previous batch's. A manual name is a reference only: an untagged
+  list is never confirmed or committed.
+- `event_check` (version 2) has `event` and `club`: `{mode, name, match: MATCHED | PARTIAL | MISMATCH | NOT_DETECTED |
+  UNRESOLVED | NOT_APPLICABLE, explanation, requires_review, candidates: [{text, mentions, evidence, registered_matches:
+  [{..., level: EXACT | PARTIAL, reason}], ambiguous}]}`; `club.excluded` lists sponsors, partners, the institution and
+  departments (never taken for the organiser). No confidence score is produced. `GET /ocr/batches/{id}` of an older batch
+  also returns `event_check_live`, the same report recomputed from its stored text (display only).
+- **Confirming a single record.** Each record carries `confirm_mode` and `blocking_issues`:
+  `NORMAL` (no warnings: `POST .../confirm` with an optional comment), `OVERRIDE` (only reviewable warnings, see
+  `validation.OVERRIDABLE_ISSUES`: send `{"override": true, "acknowledged_warnings": <the record's current issue codes>,
+  "comment": "<reason, at least 10 characters and 3 words>"}`), `BLOCKED` (a fundamental failure such as an unknown or
+  invalid USN, missing/invalid points, a duplicate row or an existing award: resolve it by Edit or Dismiss; no override
+  bypasses it, 422/409) or `DECIDED`. Refusals: no override where one is needed → 422; acknowledged codes differ from the
+  current ones → 409 (re-read the record); missing/short reason → 422; non-Dean → 403. The audit entry
+  `OCR_RECORD_CONFIRMED` gets `confirmed_with: "override"` and `override: {warnings_overridden, reason, acknowledged_by}`
+  (codes and reason only, no names). Confirming is never awarding.
+- **Same file uploaded again.** `GET /ocr/batches/{id}` (single batch only; `null` in the list) returns
+  `same_file_batches`: other batches whose document has the same SHA-256 and document type, as
+  `[{"ocr_batch_id", "status", "document_id", "uploaded_at"}]`. Informational: a re-upload is not blocked, and a student
+  already awarded for the event is flagged `POSSIBLE_DUPLICATE_AWARD` in the later batch.
+- **Bulk confirmation.** The preview writes nothing. Eligible = `VALID` in a batch that may be confirmed (tagged event,
+  event warning acknowledged). `bulk-confirm` confirms exactly the ids sent, only if every one is still VALID after
+  re-validation (409, nothing confirmed, otherwise); each gets its own `OCR_RECORD_CONFIRMED` audit entry
+  (`confirmed_with: "bulk-confirm"`) plus one `OCR_BATCH_BULK_CONFIRMED`. Max 500 ids. Not an award.
 - Batch counters: `pages_processed`, `records_detected`, `valid_records`, `exception_count` (as extracted),
   `record_counts` (current per status) and `issue_counts` (current EXCEPTION records per issue code).
 - Each record has `issues`: codes derived from `validation_message`: `UNKNOWN_USN, INVALID_USN, MISSING_USN,

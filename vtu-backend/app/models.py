@@ -272,7 +272,9 @@ class PointRequest(Base):
     __tablename__ = "point_request"
     request_id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     usn: Mapped[str] = mapped_column(ForeignKey("student.usn"), index=True)
-    event_id: Mapped[int] = mapped_column(ForeignKey("event.event_id"), index=True)
+    # NULL for a claim that names an unregistered activity (claimed_event_name) until the Dean links it to a
+    # registered event when approving it (owner-approved 2026-11-29, migration v2_0002).
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("event.event_id"), index=True)
     request_type: Mapped[str] = mapped_column(String(30))
     claimed_points: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
     reason: Mapped[str] = mapped_column(Text)
@@ -289,8 +291,14 @@ class PointRequest(Base):
     dean_decision_comment: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), **now_default())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), onupdate=func.now(), **now_default())
+    # The event name exactly as the student typed it, for an activity that is not a registered EVENT. Never turned
+    # into an EVENT automatically; kept after the Dean links the request to a registered event.
+    claimed_event_name: Mapped[str | None] = mapped_column(String(200))
     __table_args__ = (
         CheckConstraint(one_of("request_type", RequestType), name="request_type"),
+        CheckConstraint("event_id IS NOT NULL OR claimed_event_name IS NOT NULL", name="event_or_name"),
+        CheckConstraint("claimed_event_name IS NULL OR btrim(claimed_event_name) <> ''", name="claimed_event_name"),
+        CheckConstraint("claimed_event_name IS NULL OR request_type = 'NEW_ACTIVITY'", name="claimed_event_type"),
         CheckConstraint("claimed_points >= 0", name="claimed_points"),
         CheckConstraint(one_of("status", RequestStatus), name="status"),
         # A CORRECTION must point at the award it challenges; other request types must not.

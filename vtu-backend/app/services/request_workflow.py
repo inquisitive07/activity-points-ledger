@@ -13,7 +13,7 @@ violation into a 409.
 from datetime import date, datetime, timezone
 
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audit import audit, snapshot
@@ -37,8 +37,11 @@ ACCEPTS_REQUESTS = {EventStatus.PUBLISHED, EventStatus.COMPLETED}
 MAY_SUBMIT = {StudentStatus.ACTIVE}
 REVIEW_FIELDS = ("status", "club_reviewed_by", "club_reviewed_at", "club_review_comment", "dean_decided_by",
                  "dean_decided_at", "dean_decision_comment")
-SUBMIT_FIELDS = ("usn", "event_id", "request_type", "claimed_points", "reason", "submitted_by",
+SUBMIT_FIELDS = ("usn", "event_id", "claimed_event_name", "request_type", "claimed_points", "reason", "submitted_by",
                  "correction_of_ledger_id", "status")
+# Events a manual-name claim may be linked to on approval: established ones (not DRAFT). CLOSED is allowed because
+# the claim was submitted earlier, before the Dean registered or closed the event.
+LINKABLE = {EventStatus.PUBLISHED, EventStatus.COMPLETED, EventStatus.CLOSED}
 LEDGER_FIELDS = ("ledger_id", "usn", "event_id", "points_awarded", "award_date", "source_type", "source_request_id",
                  "source_ocr_batch_id", "approved_by", "approved_at", "status", "supersedes_ledger_id")
 
@@ -77,6 +80,8 @@ def submit(db: Session, user: UserAccount, data, request: Request | None = None)
     if student.student_status not in MAY_SUBMIT:
         raise HTTPException(403, f"Only currently enrolled (ACTIVE) students can submit new requests; this student "
                                  f"is {student.student_status}. Existing records remain viewable.")
+    if data.event_id is None:
+        return _submit_unregistered(db, user, usn, data, request)
     # Visibility (event_scope) and eligibility are separate checks: a CLOSED event is visible but takes no new
     # requests. Requests already open on it stay reviewable; the review functions never look at event_status.
     event = db.scalar(select(Event).where(Event.event_id == data.event_id, event_scope(user)))
@@ -119,6 +124,53 @@ def submit(db: Session, user: UserAccount, data, request: Request | None = None)
     return req
 
 
+def _submit_unregistered(db: Session, user: UserAccount, usn: str, data, request: Request | None) -> PointRequest:
+    """A NEW_ACTIVITY claim for an activity that is not a registered EVENT: the name is stored exactly as typed in
+    claimed_event_name, event_id stays NULL and no EVENT is created or matched. It has no club, so it goes to the
+    Dean (PENDING_DEAN), who links it to a registered event when approving it (dean_review)."""
+    name = data.claimed_event_name
+    if db.scalar(select(PointRequest.request_id).where(
+            PointRequest.usn == usn, PointRequest.event_id.is_(None), PointRequest.status.in_(OPEN),
+            func.lower(PointRequest.claimed_event_name) == name.lower())):
+        raise HTTPException(409, "You already have an open request for this event name")
+    req = PointRequest(usn=usn, event_id=None, claimed_event_name=name, request_type=RequestType.NEW_ACTIVITY,
+                       claimed_points=data.claimed_points, reason=data.reason, submitted_by=user.email,
+                       correction_of_ledger_id=None, status=S.PENDING_DEAN)
+    db.add(req)
+    db.flush()
+    audit(db, user.email, "REQUEST_SUBMITTED", "point_request", req.request_id,
+          new_values=snapshot(req, *SUBMIT_FIELDS), request=request)
+    return req
+
+
+def _link_event(db: Session, req: PointRequest, event_id: int | None, action: str) -> None:
+    """The Dean's link from a manual-name claim to a registered event, required to approve it (an award needs an
+    event). Refused for a claim that already names a registered event, and when rejecting."""
+    if event_id is None:
+        if action == "APPROVE" and req.event_id is None:
+            raise HTTPException(422, f"This claim names an event that is not registered ('{req.claimed_event_name}'). "
+                                     f"Select the registered event it belongs to (create it first if needed) to "
+                                     f"approve it, or reject it")
+        return
+    if req.event_id is not None:
+        raise HTTPException(422, "This request already concerns a registered event; it cannot be linked to another")
+    if action != "APPROVE":
+        raise HTTPException(422, "An event is linked only when approving a claim")
+    event = db.scalar(select(Event).where(Event.event_id == event_id).with_for_update(read=True))
+    if event is None:
+        raise not_found("Event")
+    if event.event_status not in LINKABLE:
+        raise HTTPException(409, f"'{event.event_name}' is a {event.event_status} event; publish it before linking "
+                                 f"claims to it")
+    other = db.scalar(select(PointRequest.request_id).where(
+        PointRequest.usn == req.usn, PointRequest.event_id == event.event_id, PointRequest.status.in_(OPEN),
+        PointRequest.request_id != req.request_id))
+    if other:
+        raise HTTPException(409, f"The student already has an open request (#{other}) for '{event.event_name}'; "
+                                 f"decide that request instead")
+    req.event_id = event.event_id
+
+
 def withdraw(db: Session, user: UserAccount, request_id: int, request: Request | None = None) -> PointRequest:
     _require(user, Role.STUDENT, "withdraw a request")
     req = get_visible(db, user, request_id, lock=True)           # a student's scope is their own requests
@@ -146,17 +198,23 @@ def club_review(db: Session, user: UserAccount, request_id: int, action: str, co
 
 
 def dean_review(db: Session, user: UserAccount, request_id: int, action: str, comment: str | None,
-                request: Request | None = None) -> PointRequest:
+                request: Request | None = None, event_id: int | None = None) -> PointRequest:
+    """The final decision. A claim naming an unregistered event is approved only together with the registered event
+    the Dean links it to (event_id); the typed name is kept, and the link is audited with the decision."""
     _require(user, Role.DEAN, "make the final decision")
     req = get_visible(db, user, request_id, lock=True)
     if action == "REJECT" and not comment:
         raise HTTPException(422, "A comment is required when rejecting")
-    old = snapshot(req, *REVIEW_FIELDS)
+    old, unlinked = snapshot(req, *REVIEW_FIELDS), req.event_id is None
     _move(req, S.APPROVED if action == "APPROVE" else S.REJECTED, stage=S.PENDING_DEAN)
+    _link_event(db, req, event_id, action)
     req.dean_decided_by, req.dean_decided_at, req.dean_decision_comment = user.email, _now(), comment
     award = _award(db, user, req, request) if action == "APPROVE" else None
     db.flush()
     new = snapshot(req, *REVIEW_FIELDS)
+    if unlinked:                                      # a manual-name claim: record the typed name and any link
+        old.update(event_id=None, claimed_event_name=req.claimed_event_name)
+        new.update(event_id=req.event_id, claimed_event_name=req.claimed_event_name)
     if award is not None:
         new["ledger_id"] = award.ledger_id
     audit(db, user.email, "REQUEST_APPROVED" if award else "REQUEST_REJECTED", "point_request", req.request_id,

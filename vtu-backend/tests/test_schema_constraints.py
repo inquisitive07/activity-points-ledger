@@ -143,6 +143,24 @@ def test_request_cannot_reference_unknown_ledger_row(db):
                                                                                               correction="999999"))
 
 
+def manual_request_sql(event="NULL", name="'Rush Hours 6.0'", type_="NEW_ACTIVITY", correction="NULL"):
+    return (f"INSERT INTO point_request (usn, event_id, claimed_event_name, request_type, claimed_points, reason, "
+            f"submitted_by, correction_of_ledger_id, status) VALUES ('1RV23CY402', {event}, {name}, '{type_}', 15, "
+            f"'r', 'student6@vtu.edu.in', {correction}, 'PENDING_DEAN')")
+
+
+def test_request_names_a_registered_event_or_a_typed_one(db):
+    """v2_0002 (owner-approved 2026-11-29): event_id may be NULL only when a typed event name is stored."""
+    assert "ck_point_request_event_or_name" in rejected(db, manual_request_sql(name="NULL"))
+    assert "ck_point_request_claimed_event_name" in rejected(db, manual_request_sql(name="'   '"))
+    assert "ck_point_request_claimed_event_type" in rejected(db, manual_request_sql(type_="MISSING_FROM_LIST"))
+    one_award = "(SELECT min(ledger_id) FROM point_ledger)"
+    assert "ck_point_request_claimed_event_type" in rejected(
+        db, manual_request_sql(event=HACK, type_="CORRECTION", correction=one_award))
+    db.execute(text(manual_request_sql()))                          # typed name only
+    db.execute(text(manual_request_sql(event=RHYTHM)))              # linked by the Dean: both kept
+
+
 # --- point_ledger rules ------------------------------------------------------------------------------------------
 
 def test_ledger_source_columns_must_match_source_type(db):

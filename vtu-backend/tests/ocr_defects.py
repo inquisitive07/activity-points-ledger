@@ -32,6 +32,17 @@ def skewed(img, degrees: float):
     return bgr(pil.rotate(degrees, resample=Image.BICUBIC, expand=True, fillcolor="white"))
 
 
+def keystone(img, top_degrees: float, bottom_degrees: float):
+    """A photographed page: rows rise to the right by `top_degrees` at the top and `bottom_degrees` at the bottom,
+    changing linearly in between (a phone held at an angle; the real RVCE photo had about 1.4 at the top and 0.6 at
+    the bottom of one page). Built with an OpenCV remap, not with app/ocr helpers."""
+    h, w = img.shape[:2]
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    slope = np.tan(np.radians(top_degrees + (bottom_degrees - top_degrees) * ys / max(h - 1, 1)))
+    map_y = (ys + slope * (xs - w / 2)).astype(np.float32)
+    return cv2.remap(img, xs, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+
+
 def faded(img, strength: float):
     """Ink and paper pulled toward white: strength 1 = unchanged, 0.3 = a 30 % contrast photocopy."""
     return (255 - (255 - img.astype(np.float32)) * strength).clip(0, 255).astype(np.uint8)

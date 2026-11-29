@@ -182,7 +182,9 @@ def _attachable(db: Session, user: UserAccount, document_id: int, *, own_only: b
     return doc
 
 
-def _same_event(doc: Document, event_id: int):
+def _same_event(doc: Document, event_id: int | None):
+    """A document tagged to an event backs only a request or award of that event. A request that names an
+    unregistered event (event_id None) takes untagged documents only: a tag would claim a registered event."""
     if doc.event_id is not None and doc.event_id != event_id:
         raise HTTPException(422, "The document is tagged to a different event")
 

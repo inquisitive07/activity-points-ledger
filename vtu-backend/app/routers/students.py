@@ -34,6 +34,8 @@ def summary_out(row) -> StudentSummaryOut:
 def list_students(q: str = "",
                   semester: int | None = Query(None, ge=1, le=8, description="Only students in this semester (1-8)"),
                   semester_unknown: bool = Query(False, description="Only students whose semester is not recorded"),
+                  department: str | None = Query(None, max_length=10,
+                                                 description="Only this department (within the caller's scope)"),
                   sort: Literal["usn", "semester"] = "usn", order: Literal["asc", "desc"] = "asc",
                   user: UserAccount = Depends(readers), db: Session = Depends(get_db)):
     """The caller's visible students (scope first: a HOD still sees only their own department), then the filters.
@@ -45,6 +47,8 @@ def list_students(q: str = "",
     if q.strip():
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(or_(func.lower(Student.name).like(like), func.lower(Student.usn).like(like)))
+    if department and department.strip():
+        stmt = stmt.where(Student.department_code == department.strip().upper())
     if semester is not None:
         stmt = stmt.where(Student.current_semester == semester)
     if semester_unknown:

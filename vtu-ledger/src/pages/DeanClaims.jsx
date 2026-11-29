@@ -1,179 +1,237 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
+import { useParam } from '../hooks/useParam.js';
 import { formatDate, formatDateTime, formatPoints, statusLabel } from '../utils/format.js';
-import { Page, Card, Badge, Table, row, Loading, ErrorState, GHOST, INPUT } from '../components/ui.jsx';
+import { Page, Card, Table, row, Loading, ErrorState, Notice, FilterBar, SearchInput, Pager, usePaged, GHOST_SM, INPUT, LINK, SELECTED } from '../components/ui.jsx';
+import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
+import { Drawer, DrawerSection } from '../components/Drawer.jsx';
 import { DocumentList } from '../components/Documents.jsx';
-import { ReviewCell, ReviewNote, StudentCell, useRequestReview } from '../components/Review.jsx';
+import { RequestCell, RequestEvent, RequestFacts, RequestStage, RequestTimeline, ReviewPanel, StudentCell, requestEventText, useRequestReview } from '../components/Review.jsx';
 import { REQUEST_TYPES } from '../domain.js';
 
 /** Final states. RESOLVED is set only by a committed signed list (OCR), never by a Dean action here. */
 const DECIDED = ['APPROVED', 'REJECTED', 'RESOLVED', 'WITHDRAWN'];
+/** Events a claim naming an unregistered event may be linked to (backend request_workflow.LINKABLE). */
+const LINKABLE = ['PUBLISHED', 'COMPLETED', 'CLOSED'];
+const LINK_REQUIRED = 'Select the registered event this claim belongs to before approving it (or reject it).';
 
-const clubCell = (r) => r.club_id == null ? <span className="text-mute">Non-club</span> : null;
+/**
+ * A claim whose event the student typed (no event record): the Dean links it to a registered event to approve it.
+ * The typed name is kept; nothing creates or matches an event automatically.
+ */
+function EventLink({ request, events, value, onChange }) {
+  const options = (events || []).filter((e) => LINKABLE.includes(e.event_status));
+  return (
+    <Notice tone="warn" title="The student entered an event that is not registered">
+      <p>
+        The student typed “<b className="break-words">{request.claimed_event_name}</b>”. This is not proof that an official event exists.
+        To approve the claim, link it to the registered event it belongs to; the award is written for that event and the typed
+        name stays on the request. If the activity is not registered yet, <Link to="/dean/events" className={LINK}>create it first</Link>.
+        Otherwise, reject the claim with a comment.
+      </p>
+      <label className="mt-2 block text-xs font-medium text-ink/80" htmlFor={`link-${request.request_id}`}>Registered event to link (needed only to approve)</label>
+      <select id={`link-${request.request_id}`} className={`${INPUT} mt-1`} value={value || ''} onChange={(e) => onChange(e.target.value)}>
+        <option value="">Select a registered event…</option>
+        {options.map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name} · {formatDate(e.event_date)} · {e.club_name || 'Non-club'} ({e.academic_year})</option>)}
+      </select>
+    </Notice>
+  );
+}
 
 /**
  * What approving will do to the ledger, from the student's current awards (GET /students/{usn}): the award a
  * CORRECTION supersedes, or an existing ACTIVE award that makes a new award impossible (backend 409).
  */
-function LedgerImpact({ request }) {
+function LedgerImpact({ request, event }) {
   const { data, error, loading } = useApi(({ signal }) => api.get(`/students/${encodeURIComponent(request.usn)}`, { signal }), [request.usn, request.request_id]);
-  if (loading && !data) return <Loading label="Checking the student's ledger…" />;
+  if (loading && !data) return <Loading label="Checking the student's ledger…" compact />;
   if (error) return <ErrorState error={error} title="Could not load the student's ledger" />;
   const ledger = data.ledger || [];
   if (request.request_type === 'CORRECTION') {
     const target = ledger.find((l) => l.ledger_id === request.correction_of_ledger_id);
-    if (!target) return <p className="text-sm text-brandl">Award #{request.correction_of_ledger_id} is not in this student's ledger; approval will be refused.</p>;
-    return (
-      <div className={`text-sm rounded-lg p-3 ${target.status === 'ACTIVE' ? 'bg-blue-50' : 'bg-red-50'}`}>
-        <div className="font-semibold mb-1">Correction of award #{target.ledger_id}</div>
-        <div>{target.event_name} · <b>{formatPoints(target.points_awarded)}</b> points · awarded {formatDate(target.award_date)} · {statusLabel(target.source_type)} · <Badge s={target.status} /></div>
-        {target.status === 'ACTIVE' ? (
-          <div className="text-mute mt-1">
-            Approving keeps award #{target.ledger_id} in the ledger as <b>Superseded</b> and creates a new active award of{' '}
-            <b>{formatPoints(request.claimed_points)}</b> points that supersedes it. Nothing is overwritten.
-          </div>
-        ) : <div className="text-brandl mt-1">This award is no longer active, so the correction cannot be approved (the backend will refuse it).</div>}
-      </div>
+    if (!target) return <Notice tone="err" title="Approval will be refused">Award #{request.correction_of_ledger_id} is not in this student's ledger.</Notice>;
+    return target.status === 'ACTIVE' ? (
+      <Notice tone="brand" title={`Correction of award #${target.ledger_id}`}>
+        <div>{target.event_name} · <b>{formatPoints(target.points_awarded)}</b> points · awarded {formatDate(target.award_date)} · {statusLabel(target.source_type)}</div>
+        <div className="mt-1">Approving keeps award #{target.ledger_id} in the ledger as <b>Superseded</b> and creates a new active award of <b>{formatPoints(request.claimed_points)}</b> points that supersedes it. Nothing is overwritten.</div>
+      </Notice>
+    ) : (
+      <Notice tone="err" title="Approval will be refused">Award #{target.ledger_id} is {statusLabel(target.status).toLowerCase()}, so it can no longer be corrected.</Notice>
     );
   }
-  const existing = ledger.find((l) => l.event_id === request.event_id && l.status === 'ACTIVE');
+  // A claim that names an unregistered event: the impact depends on the event the Dean links it to.
+  const eventId = request.event_id ?? event?.event_id;
+  const eventName = request.event_id != null ? request.event_name : event?.event_name;
+  if (eventId == null) {
+    return <Notice tone="brand" title="Ledger impact">Approving creates an official award of <b>{formatPoints(request.claimed_points)}</b> points once you link the claim to a registered event below. Their current total is {formatPoints(data.earned_points)} of {formatPoints(data.required_points)}.</Notice>;
+  }
+  const existing = ledger.find((l) => l.event_id === eventId && l.status === 'ACTIVE');
   return existing ? (
-    <p className="text-sm bg-red-50 rounded-lg p-3 text-brandl">
-      {request.student_name} already has an active award for {request.event_name} (award #{existing.ledger_id}, {formatPoints(existing.points_awarded)} points).
-      Approval will be refused; a change to that award needs a correction request.
-    </p>
+    <Notice tone="err" title="Possible duplicate award: approval will be refused">
+      {request.student_name} already has an active award for {eventName} (award #{existing.ledger_id}, {formatPoints(existing.points_awarded)} points). A change to that award needs a correction request.
+    </Notice>
   ) : (
-    <p className="text-sm bg-blue-50 rounded-lg p-3">
-      Approving creates an official award of <b>{formatPoints(request.claimed_points)}</b> points for {request.student_name} ({request.usn}) for {request.event_name}.
-      Current total: {formatPoints(data.earned_points)} / {formatPoints(data.required_points)}.
-    </p>
+    <Notice tone="brand" title="Ledger impact">
+      Approving creates an official award of <b>{formatPoints(request.claimed_points)}</b> points for {request.student_name} for {eventName}.
+      Their current total is {formatPoints(data.earned_points)} of {formatPoints(data.required_points)}.
+    </Notice>
   );
 }
 
 export default function DeanClaims() {
-  const [tab, setTab] = useState('pending');
+  const [tab, setTab] = useTabParam(['pending', 'decided']);
+  const [requestParam, setRequestParam] = useParam('request');
   const [type, setType] = useState('');
   const [eventId, setEventId] = useState('');
   const [club, setClub] = useState('');            // '' all | 'none' non-club | club_id
   const [status, setStatus] = useState('');
-  const [selected, setSelected] = useState(null);
+  const [q, setQ] = useState('');
   const [lastApproval, setLastApproval] = useState(null);
+  const [links, setLinks] = useState({});           // request id -> event id the Dean selected (manual-name claims)
   const events = useApi(({ signal }) => api.get('/events', { signal }), []);
   const clubs = useApi(({ signal }) => api.get('/clubs', { signal }), []);
-  const query = { status: tab === 'pending' ? 'PENDING_DEAN' : status || undefined, request_type: type, event_id: eventId };
-  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/requests', { signal, query }), [tab, type, eventId, status]);
+  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/requests', { signal, query: { request_type: type, event_id: eventId } }), [type, eventId]);
+  const all = data || [];
+  const term = q.trim().toLowerCase();
   // The API has no club filter: narrow by the request's club_id here.
-  const list = (data || [])
-    .filter((r) => (tab === 'pending' ? r.status === 'PENDING_DEAN' : DECIDED.includes(r.status)))
-    .filter((r) => !club || (club === 'none' ? r.club_id == null : String(r.club_id) === club));
+  const list = all
+    .filter((r) => (tab === 'pending' ? r.status === 'PENDING_DEAN' : DECIDED.includes(r.status) && (!status || r.status === status)))
+    .filter((r) => !club || (club === 'none' ? r.club_id == null : String(r.club_id) === club))
+    .filter((r) => !term || `${r.student_name} ${r.usn} ${r.event_name || ''} ${r.claimed_event_name || ''}`.toLowerCase().includes(term))
+    .sort(tab === 'pending' ? (a, b) => a.updated_at.localeCompare(b.updated_at) : (a, b) => b.updated_at.localeCompare(a.updated_at));
+  const paged = usePaged(list, `${tab}|${type}|${eventId}|${club}|${status}|${term}`, 25);
+  const pendingCount = all.filter((r) => r.status === 'PENDING_DEAN').length;
   const clubName = (id) => (clubs.data || []).find((c) => c.club_id === id)?.club_name || `Club #${id}`;
+  const selected = all.find((r) => String(r.request_id) === requestParam) || null;
+  const single = useApi(({ signal }) => api.get(`/requests/${requestParam}`, { signal }), [requestParam], { enabled: !!requestParam && !!data && !selected });
+  const shown = selected || (single.data && String(single.data.request_id) === requestParam ? single.data : null);
+  const eventById = (id) => (events.data || []).find((e) => String(e.event_id) === String(id)) || null;
+  const linkedEvent = shown && shown.event_id == null ? eventById(links[shown.request_id]) : null;
 
   const reviewer = useRequestReview({
     endpoint: 'dean-review',
-    confirmText: (r, action) => {
-      if (action === 'REJECT') return `Reject request #${r.request_id} (${r.student_name}, ${r.event_name})?\n\nNo points are awarded and the student sees your comment.`;
+    describe: (r, action) => {
+      if (action === 'REJECT') return { title: `Reject request #${r.request_id}?`, body: `No points are awarded. ${r.student_name} will see your comment.`, confirmLabel: 'Reject request', tone: 'danger' };
       if (r.request_type === 'CORRECTION') {
-        return `Approve correction #${r.request_id} for ${r.student_name} (${r.usn}), ${r.event_name}?\n\n`
-          + `Award #${r.correction_of_ledger_id} stays in the ledger as SUPERSEDED (its values are kept) and a new ACTIVE `
-          + `POINT_LEDGER award of ${formatPoints(r.claimed_points)} points is created. Nothing is overwritten.`;
+        return {
+          title: 'Approve this correction?',
+          body: `For ${r.student_name} (${r.usn}), ${r.event_name}:`,
+          details: [`Award #${r.correction_of_ledger_id} stays in the ledger as Superseded, with its values kept.`, `A new active award of ${formatPoints(r.claimed_points)} points is created and supersedes it.`, 'Nothing is overwritten.'],
+          confirmLabel: 'Approve correction',
+        };
       }
-      return `Approve request #${r.request_id}?\n\nThis creates an official POINT_LEDGER award of ${formatPoints(r.claimed_points)} points `
-        + `for ${r.student_name} (${r.usn}) for ${r.event_name}. Awards are never edited; a later change needs a correction that supersedes it.`;
+      if (r.event_id == null) {
+        const ev = eventById(links[r.request_id]);
+        return {
+          title: 'Link the event and create an official award?',
+          body: `This links request #${r.request_id} to the registered event “${ev?.event_name}” and creates an official ledger award of ${formatPoints(r.claimed_points)} points for ${r.student_name} (${r.usn}) for that event.\nThe student typed “${r.claimed_event_name}”; that name stays on the request. Awards are never edited; a later change needs a correction that supersedes it.`,
+          confirmLabel: 'Link event and create award',
+        };
+      }
+      return {
+        title: 'Approve and create an official award?',
+        body: `This creates an official ledger award of ${formatPoints(r.claimed_points)} points for ${r.student_name} (${r.usn}) for ${r.event_name}.\nAwards are never edited; a later change needs a correction that supersedes it.`,
+        confirmLabel: 'Approve and create award',
+      };
     },
-    successText: (r, action, out) => (action === 'APPROVE'
-      ? `Request #${r.request_id} approved — award #${out.ledger_id} created (${formatPoints(out.claimed_points)} points).`
-      : `Request #${r.request_id} rejected.`),
+    successText: (r, action, out) => (action === 'APPROVE' ? `Request #${r.request_id} approved: award #${out.ledger_id} created (${formatPoints(out.claimed_points)} points).` : `Request #${r.request_id} rejected.`),
     onDone: (r, action, out) => {
-      if (out && action === 'APPROVE') setLastApproval({ request: r, ledgerId: out.ledger_id });
-      if (out && selected?.request_id === r.request_id) setSelected(null);
+      if (out && action === 'APPROVE') setLastApproval({ request: out, ledgerId: out.ledger_id });
+      if (out) setRequestParam(null);
       reload();
     },
   });
 
-  const tabBtn = (key, label) => (
-    <button type="button" onClick={() => { setTab(key); setSelected(null); }}
-      className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${tab === key ? 'bg-brand text-white' : 'border border-brand text-brand hover:bg-soft/30'}`}>{label}</button>
-  );
-  const eventCell = (r) => <div className="min-w-[8rem]">{r.event_name}<div className="text-xs">{clubCell(r) || <span className="text-mute">{clubName(r.club_id)}</span>}</div></div>;
-  const files = (r) => (
-    <button type="button" className={GHOST} onClick={() => setSelected(selected?.request_id === r.request_id ? null : r)}>
-      {r.document_count} · {selected?.request_id === r.request_id ? 'Hide' : 'Details'}
-    </button>
-  );
+  const eventCell = (r) => <div className="min-w-[8rem]"><div className="text-ink"><RequestEvent request={r} /></div><div className="text-xs text-mute">{r.event_id == null ? 'No event record' : r.club_id == null ? 'Non-club' : clubName(r.club_id)}</div></div>;
+  const open = (r) => <button type="button" className={GHOST_SM} onClick={() => setRequestParam(r.request_id)}>{r.status === 'PENDING_DEAN' ? 'Review' : 'Details'}<span className="sr-only"> request {r.request_id}</span></button>;
 
   return (
-    <Page title="Claim Approvals" sub="Final decisions on student requests. Approval writes the official Activity Point Ledger; rejection needs a comment.">
-      <div className="flex flex-wrap gap-2 mb-3">
-        {tabBtn('pending', 'Pending Dean approval')}
-        {tabBtn('decided', 'Decided')}
-        <select className={`${INPUT} max-w-[11rem]`} value={type} onChange={(e) => setType(e.target.value)} aria-label="Request type">
-          <option value="">All request types</option>
-          {REQUEST_TYPES.map((t) => <option key={t} value={t}>{statusLabel(t)}</option>)}
-        </select>
-        <select className={`${INPUT} max-w-[11rem]`} value={club} onChange={(e) => setClub(e.target.value)} aria-label="Club">
-          <option value="">All clubs</option><option value="none">Non-club events</option>
-          {(clubs.data || []).map((c) => <option key={c.club_id} value={c.club_id}>{c.club_name}</option>)}
-        </select>
-        <select className={`${INPUT} max-w-[13rem]`} value={eventId} onChange={(e) => setEventId(e.target.value)} aria-label="Event">
-          <option value="">All events</option>
-          {(events.data || []).map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name} ({e.academic_year})</option>)}
-        </select>
-        {tab === 'decided' && (
-          <select className={`${INPUT} max-w-[10rem]`} value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Outcome">
-            <option value="">All outcomes</option>
-            {DECIDED.map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
-          </select>
-        )}
-        {loading && data && <span className="text-xs text-mute self-center" role="status">Refreshing…</span>}
-      </div>
+    <Page title="Claim approvals" sub="Final decisions on student requests. Approving writes the official Activity Points Ledger; rejecting needs a comment.">
       {lastApproval && (
-        <p className="bg-emerald-50 text-ok rounded-lg px-3 py-2 text-sm mb-3 flex justify-between gap-2" role="status">
-          <span>Request #{lastApproval.request.request_id} ({lastApproval.request.student_name}, {lastApproval.request.event_name}) approved — ledger award #{lastApproval.ledgerId} created.</span>
-          <button type="button" className="text-mute" onClick={() => setLastApproval(null)} aria-label="Dismiss">✕</button>
-        </p>
+        <Notice tone="ok" title={`Request #${lastApproval.request.request_id} approved`} onDismiss={() => setLastApproval(null)}>
+          Official ledger award #{lastApproval.ledgerId} was created for {lastApproval.request.student_name} ({requestEventText(lastApproval.request)}).
+        </Notice>
       )}
-      <Card>
-        {error && <ErrorState error={error} onRetry={reload} />}
-        {loading && !data ? <Loading label="Loading requests…" /> : tab === 'pending' ? (
-          <Table cols={['ID', 'Student', 'Event', 'Type', 'Claimed', 'Reason', 'Corrects', 'Club review', 'Files', 'Submitted', 'Decision']}
-            empty={type || eventId || club ? 'No pending requests match these filters.' : 'Nothing is waiting for your decision.'}
-            rows={list.map((r) => row(r.request_id, [
-              `#${r.request_id}`, <StudentCell request={r} />, eventCell(r),
-              <span className="whitespace-nowrap">{statusLabel(r.request_type)}</span>,
-              formatPoints(r.claimed_points),
-              <div className="text-xs min-w-[12rem] max-w-xs break-words">{r.reason}</div>,
-              r.correction_of_ledger_id != null ? `Award #${r.correction_of_ledger_id}` : '—',
-              r.club_id == null ? <span className="text-xs text-mute">Non-club: no club review</span>
-                : <ReviewNote at={r.club_reviewed_at} by={r.club_reviewed_by} comment={r.club_review_comment} none="Not club-reviewed" />,
-              files(r),
-              <span className="text-xs whitespace-nowrap">{formatDateTime(r.created_at)}</span>,
-              <ReviewCell request={r} reviewer={reviewer} actions={[{ action: 'APPROVE', label: 'Approve', primary: true }, { action: 'REJECT', label: 'Reject' }]} />,
-            ], selected?.request_id === r.request_id ? 'bg-soft/20' : ''))} />
-        ) : (
-          <Table cols={['ID', 'Student', 'Event', 'Type', 'Claimed', 'Outcome', 'Award', 'Club review', 'Dean decision', 'Files', 'Updated']}
-            empty="No decided requests match these filters."
-            rows={list.map((r) => row(r.request_id, [
-              `#${r.request_id}`, <StudentCell request={r} />, eventCell(r),
-              <span className="whitespace-nowrap">{statusLabel(r.request_type)}</span>,
-              formatPoints(r.claimed_points),
-              <Badge s={r.status} />,
-              r.ledger_id != null ? `#${r.ledger_id}` : '—',
-              <ReviewNote at={r.club_reviewed_at} by={r.club_reviewed_by} comment={r.club_review_comment} none={r.club_id == null ? 'Non-club' : 'Not club-reviewed'} />,
-              <ReviewNote at={r.dean_decided_at} by={r.dean_decided_by} comment={r.dean_decision_comment} />,
-              files(r),
-              <span className="text-xs whitespace-nowrap">{formatDateTime(r.updated_at)}</span>,
-            ], selected?.request_id === r.request_id ? 'bg-soft/20' : ''))} />
-        )}
-      </Card>
-      {selected && (
-        <Card title={`Request #${selected.request_id} · ${selected.student_name} (${selected.usn}) · ${selected.event_name}`}>
-          <p className="text-sm mb-3"><span className="text-mute">Reason:</span> {selected.reason}</p>
-          {selected.status === 'PENDING_DEAN' && <div className="mb-3"><LedgerImpact key={selected.request_id} request={selected} /></div>}
-          <div className="text-sm font-semibold mb-1">Evidence</div>
-          <DocumentList key={selected.request_id} query={{ request_id: selected.request_id }} empty="No documents are attached to this request." />
+      <Tabs id="claims" label="Claim approvals" value={tab} onChange={setTab} tabs={[
+        { key: 'pending', label: 'Awaiting decision', count: data ? pendingCount : null },
+        { key: 'decided', label: 'Decided' },
+      ]} />
+      <TabPanel id="claims" tab={tab}>
+        <Card>
+          <FilterBar className="mb-4">
+            <SearchInput value={q} onChange={setQ} placeholder="Search student or event…" label="Search requests" />
+            <select className={`${INPUT} w-full sm:w-44`} value={type} onChange={(e) => setType(e.target.value)} aria-label="Request type">
+              <option value="">All request types</option>
+              {REQUEST_TYPES.map((t) => <option key={t} value={t}>{statusLabel(t)}</option>)}
+            </select>
+            <select className={`${INPUT} w-full sm:w-44`} value={club} onChange={(e) => setClub(e.target.value)} aria-label="Club">
+              <option value="">All clubs</option><option value="none">Non-club events</option>
+              {(clubs.data || []).map((c) => <option key={c.club_id} value={c.club_id}>{c.club_name}</option>)}
+            </select>
+            <select className={`${INPUT} w-full sm:w-52`} value={eventId} onChange={(e) => setEventId(e.target.value)} aria-label="Event">
+              <option value="">All events</option>
+              {(events.data || []).map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name} ({e.academic_year})</option>)}
+            </select>
+            {tab === 'decided' && (
+              <select className={`${INPUT} w-full sm:w-40`} value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Outcome">
+                <option value="">All outcomes</option>
+                {DECIDED.map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
+              </select>
+            )}
+            {loading && data && <span className="text-xs text-mute" role="status">Refreshing…</span>}
+          </FilterBar>
+          {error && <ErrorState error={error} onRetry={reload} />}
+          {loading && !data ? <Loading label="Loading requests…" /> : (
+            <>
+              <Table cols={tab === 'pending'
+                ? ['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, { label: 'Claimed', className: 'hidden sm:table-cell' }, { label: 'Club review', className: 'hidden lg:table-cell' }, { label: 'Submitted', className: 'hidden xl:table-cell' }, { label: '', key: 'a' }]
+                : ['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, { label: 'Claimed', className: 'hidden sm:table-cell' }, 'Outcome', { label: '', key: 'a' }]}
+                empty={tab === 'pending' ? (type || eventId || club || term ? 'No pending requests match these filters.' : 'Nothing is waiting for your decision.') : 'No decided requests match these filters.'}
+                rows={paged.shown.map((r) => row(r.request_id, tab === 'pending' ? [
+                  <RequestCell request={r} />, <StudentCell request={r} />, eventCell(r),
+                  <span className="tabular-nums">{formatPoints(r.claimed_points)}</span>,
+                  r.club_id == null ? <span className="text-xs text-mute">Not required</span> : r.club_reviewed_at ? <span className="text-xs">Verified · {formatDateTime(r.club_reviewed_at)}</span> : <span className="text-xs text-mute">Not club-reviewed</span>,
+                  <span className="whitespace-nowrap text-xs">{formatDateTime(r.created_at)}</span>,
+                  <div className="flex justify-end">{open(r)}</div>,
+                ] : [
+                  <RequestCell request={r} />, <StudentCell request={r} />, eventCell(r),
+                  <span className="tabular-nums">{formatPoints(r.claimed_points)}</span>,
+                  <RequestStage request={r} />,
+                  <div className="flex justify-end">{open(r)}</div>,
+                ], shown?.request_id === r.request_id ? SELECTED : ''))} />
+              <Pager paged={paged} noun="requests" />
+            </>
+          )}
         </Card>
-      )}
+      </TabPanel>
+
+      <Drawer open={!!requestParam} onClose={() => setRequestParam(null)} size="xl"
+        title={shown ? `Request #${shown.request_id} · ${shown.student_name}` : `Request #${requestParam}`}
+        sub={shown ? `${statusLabel(shown.request_type)} · ${requestEventText(shown)}${shown.event_id == null ? '' : shown.club_id == null ? ' · Non-club' : ` · ${clubName(shown.club_id)}`}` : null}
+        footer={shown?.status === 'PENDING_DEAN' ? (
+          <ReviewPanel request={shown} reviewer={reviewer}
+            consequence="Approving creates the official award shown above; rejecting awards nothing."
+            actions={[{ action: 'REJECT', label: 'Reject' }, shown.event_id == null
+              ? { action: 'APPROVE', label: 'Link event and approve', primary: true, body: linkedEvent ? { event_id: linkedEvent.event_id } : undefined, blocked: linkedEvent ? undefined : LINK_REQUIRED }
+              : { action: 'APPROVE', label: shown.request_type === 'CORRECTION' ? 'Approve correction' : 'Approve and create award', primary: true }]} />
+        ) : null}>
+        {!shown ? (single.error ? <ErrorState error={single.error} title="Could not load this request" /> : <Loading label="Loading request…" />) : (
+          <>
+            {shown.status === 'PENDING_DEAN' && shown.event_id == null && (
+              <EventLink request={shown} events={events.data} value={links[shown.request_id]} onChange={(v) => setLinks((x) => ({ ...x, [shown.request_id]: v }))} />
+            )}
+            {shown.status === 'PENDING_DEAN' && <LedgerImpact key={shown.request_id} request={shown} event={linkedEvent} />}
+            <RequestFacts request={shown} />
+            <DrawerSection title="Evidence">
+              <DocumentList key={shown.request_id} query={{ request_id: shown.request_id }} empty="No documents are attached to this request." />
+            </DrawerSection>
+            <DrawerSection title="Progress"><RequestTimeline request={shown} /></DrawerSection>
+            <p className="text-xs text-mute">Student record: <Link to={`/dean/students?usn=${encodeURIComponent(shown.usn)}`} className={LINK}>{shown.usn}</Link></p>
+          </>
+        )}
+      </Drawer>
     </Page>
   );
 }

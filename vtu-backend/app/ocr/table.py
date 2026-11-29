@@ -28,6 +28,7 @@ reason, never turned into a record and never silently dropped.
 Nothing here corrects anything the engine read. A USN is passed on exactly as read, so a misread USN is caught by
 validation (app/ocr/validation.py) and settled by the Dean.
 """
+import math
 import re
 from dataclasses import dataclass
 from statistics import median
@@ -80,18 +81,143 @@ class ParsedRow:
     cell_roles: list | None = None                  # per cell, the column it was given to ("stray" if unused)
 
 
-def _visual_rows(lines: list[TextLine]) -> list[list[TextLine]]:
-    """Group one page's lines into rows: lines whose vertical centres are within half a line height."""
-    if not lines:
-        return []
-    tolerance = median(line.height for line in lines) / 2
+FRAGMENT_HEIGHT = 0.5           # a line less than half the usual line height is a fragment (a speck, a dot, a stroke)
+
+
+def _group(lines: list[TextLine], key, tolerance: float) -> list[list[TextLine]]:
+    """Rows of lines whose keys are within `tolerance` of the row's median. Rows are built from lines of ordinary
+    height; a fragment (a speck the engine read as '3' between two rows) never anchors a row that real cells then
+    join. It is added to a row only if it lies within half the tolerance of it, otherwise it stays on its own and is
+    rejected later as not a participant row (with the reason kept)."""
+    height = median(l.height for l in lines)
+    normal = [l for l in lines if l.height >= FRAGMENT_HEIGHT * height]
+    fragments = [l for l in lines if l.height < FRAGMENT_HEIGHT * height]
+    if not normal:
+        normal, fragments = lines, []
     rows: list[list[TextLine]] = []
-    for line in sorted(lines, key=lambda l: l.y_center):
-        if rows and abs(line.y_center - median(l.y_center for l in rows[-1])) <= tolerance:
+    for line in sorted(normal, key=key):
+        if rows and abs(key(line) - median(key(l) for l in rows[-1])) <= tolerance:
             rows[-1].append(line)
         else:
             rows.append([line])
-    return [sorted(row, key=lambda l: l.box[0]) for row in rows]
+    centres = [median(key(l) for l in row) for row in rows]
+    for line in fragments:
+        nearest = min(range(len(rows)), key=lambda i: abs(centres[i] - key(line)), default=None)
+        if nearest is not None and abs(centres[nearest] - key(line)) <= tolerance / 2:
+            rows[nearest].append(line)
+        else:
+            rows.append([line])
+            centres.append(key(line))
+    order = sorted(range(len(rows)), key=lambda i: centres[i])
+    return [sorted(rows[i], key=lambda l: l.box[0]) for i in order]
+
+
+def _x_center(line: TextLine) -> float:
+    return (line.box[0] + line.box[2]) / 2
+
+
+# Row tilt. A photographed list is rarely level, and is often tilted more at one end of the page than at the other
+# (keystone). On a real RVCE photo the right end of a row sat 11-18 px higher than its left end at the top of a page
+# (about 1.2 degrees), which is more than half a line height: grouping by plain y then put the serial number of row n
+# with the USN of row n+1. Preprocessing leaves such a page alone (its whole-page skew is below Config.min_skew, and
+# resampling small text loses characters), so the parser follows the tilt instead: it measures how much rows rise or
+# fall per pixel to the right, as a straight-line function of y, and groups lines along that slope. Pixels and text are
+# not changed; only which lines are treated as one row.
+MIN_SLOPE_SAMPLES = 5           # rows needed to measure the tilt of a page
+MIN_SLOPE = 0.002               # about 0.1 degree over the page: below this, grouping by plain y is the same
+MAX_SLOPE = 0.06                # about 3.4 degrees: preprocessing straightens more than this; a larger fit is not trusted
+SLOPE_OUTLIER = 0.004           # residual (about 0.23 degree) below which a row's slope always counts as consistent
+
+
+def _fit_slope(rows: list[list[TextLine]], height: float):
+    """slope(y) = a + b*y fitted to rows whose lines spread across the page, or None when the page is level or the fit
+    is not trustworthy. Rows grouped wrongly (a serial number of one row with the USN of the next) have a slope far
+    from the others and are dropped as outliers before the final fit."""
+    samples = []
+    for row in rows:
+        if len(row) < 2:
+            continue
+        left, right = row[0], row[-1]
+        dx = _x_center(right) - _x_center(left)
+        if dx >= 8 * height:
+            samples.append(((left.y_center + right.y_center) / 2, (right.y_center - left.y_center) / dx))
+    for _ in range(4):
+        if len(samples) < MIN_SLOPE_SAMPLES:
+            return None
+        n = len(samples)
+        my, ms = sum(y for y, _ in samples) / n, sum(s for _, s in samples) / n
+        var = sum((y - my) ** 2 for y, _ in samples)
+        b = sum((y - my) * (s - ms) for y, s in samples) / var if var else 0.0
+        a = ms - b * my
+        residuals = [abs(s - (a + b * y)) for y, s in samples]
+        limit = max(4 * 1.4826 * median(residuals), SLOPE_OUTLIER)
+        kept = [smp for smp, r in zip(samples, residuals) if r <= limit]
+        if len(kept) == n:
+            break
+        samples = kept
+    else:
+        return None
+    lo, hi = min(y for y, _ in samples), max(y for y, _ in samples)
+    ends = (a + b * lo, a + b * hi)
+    if max(abs(s) for s in ends) < MIN_SLOPE or max(abs(s) for s in ends) > MAX_SLOPE:
+        return None
+    return lambda y: a + b * min(max(y, lo), hi)          # held constant beyond the measured rows
+
+
+SLOPE_STEP = 0.001              # about 0.06 degree: under 1 px over a table 800 px wide
+
+
+def _projection_slope(lines: list[TextLine], height: float) -> float:
+    """The one slope along which the most text boxes line up: for each candidate slope, count the pairs of boxes whose
+    centres, projected along it, lie within a quarter line height. At the true tilt the cells of each row coincide.
+    This needs no row grouping, so it also works when plain-y grouping is wrong for every row (a tilt of about a row
+    pitch across the table), and it only seeds the grouping that _fit_slope then measures and checks."""
+    window = height / 4
+    centres = [(_x_center(l), l.y_center) for l in lines]
+
+    def aligned_pairs(slope: float) -> int:
+        ys = sorted(y - slope * x for x, y in centres)
+        pairs = start = 0
+        for i, y in enumerate(ys):
+            while y - ys[start] > window:
+                start += 1
+            pairs += i - start
+        return pairs
+
+    best, best_pairs = 0.0, aligned_pairs(0.0)
+    steps = round(MAX_SLOPE / SLOPE_STEP)
+    for k in sorted(range(-steps, steps + 1), key=abs):     # on a tie the smaller tilt wins
+        pairs = aligned_pairs(k * SLOPE_STEP)
+        if pairs > best_pairs:
+            best, best_pairs = k * SLOPE_STEP, pairs
+    return best
+
+
+def _visual_rows(lines: list[TextLine], info: dict | None = None) -> list[list[TextLine]]:
+    """Group one page's lines into rows: lines whose vertical centres, measured along the page's row tilt, are within
+    half a line height. A level page, a page with too few rows to measure, or a tilt that cannot be trusted is grouped
+    by plain y, exactly as before. When `info` is given, the tilt that was followed is recorded in it (degrees at the
+    top and bottom of the page)."""
+    if not lines:
+        return []
+    height = median(line.height for line in lines)
+    tolerance = height / 2
+    seed = _projection_slope(lines, height)
+    rows = _group(lines, lambda l: l.y_center - seed * _x_center(l), tolerance)
+    slope = None
+    for _ in range(2):                  # measured from the seeded rows, then once more from the regrouped rows
+        fitted = _fit_slope(rows, height)
+        if fitted is None:
+            break
+        slope = fitted
+        rows = _group(lines, lambda l, s=slope: l.y_center - s(l.y_center) * _x_center(l), tolerance)
+    if slope is None:
+        return _group(lines, lambda l: l.y_center, tolerance)
+    if info is not None:
+        ys = [l.y_center for l in lines]
+        info["row_tilt_degrees"] = [round(math.degrees(math.atan(slope(min(ys)))), 2),
+                                    round(math.degrees(math.atan(slope(max(ys)))), 2)]
+    return rows
 
 
 # --- header -----------------------------------------------------------------------------------------------------
@@ -289,8 +415,12 @@ def rows_from_lines(lines: list[TextLine], pages: int) -> Extraction:
     order: tuple[str, ...] = DEFAULT_ORDER
     rows: list[ExtractedRow] = []
     methods = {"geometry": 0, "tokens": 0}
+    tilt = {}
     for page in range(1, pages + 1):
-        page_rows = _visual_rows([l for l in lines if l.page_number == page])
+        page_info: dict = {}
+        page_rows = _visual_rows([l for l in lines if l.page_number == page], page_info)
+        if page_info:
+            tilt[str(page)] = page_info["row_tilt_degrees"]
         in_table = header_seen                          # a later page without a header continues the table
         items = []                                      # (cells, text, order in force) of table rows, in page order
         for visual in page_rows:
@@ -323,9 +453,14 @@ def rows_from_lines(lines: list[TextLine], pages: int) -> Extraction:
                 continue
             row_number += 1
             methods[parsed.method] += 1
+            # The row's confidence is that of the text its USN, NAME and POINTS were read from. A serial number or a
+            # stray mark (a tick, show-through from the back of the sheet) contributes no value, so its confidence
+            # must not block matching of a cleanly read USN; every cell keeps its own confidence in raw["cells"].
+            value_cells = [l for i, l in enumerate(cells)
+                           if parsed.cell_roles and parsed.cell_roles[i] in (ROLE_USN, ROLE_NAME, ROLE_POINTS)]
             rows.append(ExtractedRow(
                 page_number=page, row_number=row_number, usn=parsed.usn, name=parsed.name, points=parsed.points,
-                confidence=round(min(l.confidence for l in cells), 4), structure_issue=parsed.issue,
+                confidence=round(min(l.confidence for l in value_cells or cells), 4), structure_issue=parsed.issue,
                 raw={"text": text, "method": parsed.method, "serial": parsed.serial,
                      "columns": parsed.columns or None,
                      "cells": [{"text": l.text, "confidence": round(l.confidence, 4),
@@ -339,4 +474,4 @@ def rows_from_lines(lines: list[TextLine], pages: int) -> Extraction:
         raise ExtractionError("The participant table has a header row but no participant rows could be read.")
     return Extraction(pages_processed=pages, rows=rows, title_text=" ".join(title),
                       metadata={"title_lines": title, "header": header_text, "column_order": list(first_order or ()),
-                                "row_methods": methods, "unparsed_lines": unparsed})
+                                "row_methods": methods, "row_tilt_degrees": tilt, "unparsed_lines": unparsed})

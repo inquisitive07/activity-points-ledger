@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, ChevronsUpDown } from 'lucide-react';
-import { Field, INPUT } from './ui.jsx';
+import { INPUT } from './ui.jsx';
 
 /** Semesters the backend accepts (STUDENT.current_semester is 1-8, or null when it is not recorded). */
 export const SEMESTERS = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -34,15 +34,15 @@ export function useStudentFilters() {
   };
 }
 
-export function SemesterFilter({ value, onChange, className = 'w-40' }) {
+export function SemesterFilter({ value, onChange, className = 'w-full sm:w-40' }) {
   return (
-    <Field label="Semester" className={className}>
-      <select className={INPUT} value={value} onChange={(e) => onChange(e.target.value)}>
+    <div className={className}>
+      <select className={INPUT} value={value} onChange={(e) => onChange(e.target.value)} aria-label="Semester">
         <option value="ALL">All semesters</option>
         {SEMESTERS.map((s) => <option key={s} value={String(s)}>Semester {s}</option>)}
         <option value="UNKNOWN">{UNKNOWN_SEMESTER}</option>
       </select>
-    </Field>
+    </div>
   );
 }
 
@@ -54,7 +54,7 @@ export function semesterColumn(order, onClick) {
     key: 'semester',
     ariaSort: order === 'asc' ? 'ascending' : order === 'desc' ? 'descending' : 'none',
     node: (
-      <button type="button" onClick={onClick} className="inline-flex items-center gap-1 uppercase font-medium hover:text-brand"
+      <button type="button" onClick={onClick} className="inline-flex items-center gap-1 font-medium hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 rounded"
         title={`Sort by semester: next is ${next}`} aria-label={`Semester, sort: next is ${next}`}>
         Sem <Icon size={12} aria-hidden="true" />
       </button>

@@ -16,7 +16,9 @@ from decimal import Decimal
 import pytest
 
 import ocr_documents as docs
-from app.models import OcrBatch, OcrRecord
+from sqlalchemy import select
+
+from app.models import OcrBatch, OcrRecord, PointLedgerDocument
 from app.ocr import ExtractionError, get_extractor
 from app.ocr.paddle import PaddleExtractor
 from app.ocr.validation import usn_format_ok
@@ -325,6 +327,109 @@ def test_real_ocr_through_validation_matching_and_staging(engine, api, as_, db):
     assert db.query(OcrRecord).filter_by(ocr_batch_id=batch_id).count() == 7
     assert db.get(OcrBatch, batch_id).status == "REVIEW"
     assert official_state(db) == before
+
+
+E2E_ROWS = [
+    {"name": "Neha Patil", "usn": NEHA, "points": "10"},
+    {"name": "Ishita Rao", "usn": ISHITA, "points": "10"},
+    {"name": "Karthik Bhat", "usn": KARTHIK, "points": "7.5"},
+    {"name": "Sanjay Kumar", "usn": "1RV22CS999", "points": "10"},                 # not a registered student
+    {"name": "Aarav Sharma", "usn": "IRV22CS001", "points": "15"},                 # 'I' printed where '1' belongs
+    {"name": "Mutturaj Kandeppanor", "usn": None, "points": "15"},                 # USN cell empty
+]
+
+
+def test_synthetic_end_to_end_from_upload_to_the_students_view(engine, api, as_, db):
+    """SYNTHETIC end-to-end run (fictional students of the seed, generated document; not a real-world matching
+    evaluation), with the real PaddleOCR engine, in the isolated test database (rolled back afterwards):
+    upload -> OCR -> staged rows -> matching -> exceptions -> event warning acknowledged -> correction -> confirmation
+    -> commit -> ledger rows -> audit trail -> the student sees the points."""
+    from app.main import app
+    from test_ocr import AARAV_USN, audits, commit, event_id, ledger_of, official_state
+    app.dependency_overrides[get_extractor] = lambda: engine
+    title = "Activity Points List - signed by the Dean"          # names no event: a batch-level warning
+    pdf = docs.pdf([docs.render_page(E2E_ROWS[:3], "rvce", title),
+                    docs.render_page(E2E_ROWS[3:], "rvce", None, header=False, first_serial=4)])
+    karthik_before = Decimal(api.get(f"/students/{KARTHIK}", headers=as_("student5@vtu.edu.in")).json()["earned_points"])
+    before = official_state(db)
+
+    # 1-2. upload the signed list and process it with the real engine
+    up = api.post("/documents", headers=as_(DEAN), data={"document_type": "SIGNED_POINT_LIST",
+                                                          "event_id": str(event_id(db, CLOUD))},
+                  files={"file": ("signed-list.pdf", pdf, "application/pdf")})
+    assert up.status_code == 201, up.text
+    doc_id = up.json()["document_id"]
+    bid = api.post("/ocr/batches", headers=as_(DEAN), json={"document_id": doc_id}).json()["ocr_batch_id"]
+    b = api.get(f"/ocr/batches/{bid}", headers=as_(DEAN)).json()
+    assert b["status"] == "REVIEW", b["error_message"]
+    assert b["extracted_metadata"]["progress"] == {**b["extracted_metadata"]["progress"], "pages_done": 2,
+                                                   "pages_total": 2}
+    assert official_state(db) == before                                     # OCR alone awarded nothing
+
+    # 3-5. extracted rows, matching and exceptions
+    recs = api.get(f"/ocr/batches/{bid}/records", headers=as_(DEAN)).json()
+    assert len(recs) == 6 and (b["valid_records"], b["exception_count"]) == (3, 3)
+    for usn in (NEHA, ISHITA, KARTHIK):
+        assert by_usn(recs, usn)["validation_status"] == "VALID" and by_usn(recs, usn)["matched_student_usn"] == usn
+    assert by_usn(recs, "1RV22CS999")["issues"] == ["UNKNOWN_USN"]
+    misread = by_usn(recs, "IRV22CS001")
+    assert misread["issues"] == ["INVALID_USN"] and misread["matched_student_usn"] is None
+    no_usn = next(r for r in recs if r["extracted_name"] == "Mutturaj Kandeppanor")
+    assert "MISSING_USN" in no_usn["issues"]
+
+    # 6. the event warning blocks every step toward an award until the Dean acknowledges it with a reason
+    assert [w["code"] for w in b["batch_warnings"]] == ["UNMATCHED_EVENT"] and b["event_acknowledgment_required"]
+    assert api.post(f"/ocr/batches/{bid}/confirm-valid", headers=as_(DEAN)).status_code == 409
+    ack = api.post(f"/ocr/batches/{bid}/acknowledge-event-mismatch", headers=as_(DEAN),
+                   json={"reason": "The club submitted this list for the Cloud Computing Workshop on paper."})
+    assert ack.status_code == 200 and not ack.json()["event_acknowledgment_required"], ack.text
+
+    # 7. correct the misread USN by selecting the student; OCR's reading stays as evidence
+    fixed = api.patch(f"/ocr/records/{misread['ocr_record_id']}", headers=as_(DEAN),
+                      json={"matched_student_usn": AARAV_USN})
+    assert fixed.status_code == 200, fixed.text
+    fixed = fixed.json()
+    assert fixed["extracted_usn"] == "IRV22CS001" and fixed["raw_extraction"]["usn"] == "IRV22CS001"
+    assert fixed["matched_student_usn"] == AARAV_USN and fixed["issues"] == ["SELECTED_STUDENT_DIFFERS"]
+
+    # 8. confirm the clean rows in one step, the corrected row explicitly; dismiss what cannot be awarded
+    assert api.post(f"/ocr/batches/{bid}/confirm-valid", headers=as_(DEAN)).json()["records_confirmed"] == 3
+    # a warning (selected student differs from what OCR read) is confirmed only as an explicit, reasoned override
+    assert api.post(f"/ocr/records/{fixed['ocr_record_id']}/confirm", headers=as_(DEAN),
+                    json={"comment": "Checked against the printed list"}).status_code == 422
+    assert api.post(f"/ocr/records/{fixed['ocr_record_id']}/confirm", headers=as_(DEAN),
+                    json={"comment": "Checked against the printed list", "override": True,
+                          "acknowledged_warnings": ["SELECTED_STUDENT_DIFFERS"]}).status_code == 200
+    for rec in (by_usn(recs, "1RV22CS999"), no_usn):
+        assert api.post(f"/ocr/records/{rec['ocr_record_id']}/dismiss", headers=as_(DEAN)).status_code == 200
+
+    # 9-10. commit: one transaction writes the official awards, each linked to the signed list
+    out = commit(api, as_, bid)
+    assert out["awards_created"] == 4 and out["records_dismissed"] == 2 and out["batch"]["status"] == "COMMITTED"
+    awards = {a.usn: a for a in ledger_of(db, bid)}
+    assert {u: a.points_awarded for u, a in awards.items()} == {NEHA: Decimal("10.00"), ISHITA: Decimal("10.00"),
+                                                                 KARTHIK: Decimal("7.50"), AARAV_USN: Decimal("15.00")}
+    assert all(a.source_type == "BULK_APPROVAL" and a.status == "ACTIVE" and a.approved_by == DEAN
+               and a.source_request_id is None for a in awards.values())
+    links = {(l.ledger_id, l.document_id) for l in db.scalars(select(PointLedgerDocument).where(
+        PointLedgerDocument.ledger_id.in_([a.ledger_id for a in awards.values()])))}
+    assert links == {(a.ledger_id, doc_id) for a in awards.values()}
+
+    # 11. the audit trail covers every step, in the same transactions as the changes
+    for action, n in (("OCR_BATCH_CREATED", 1), ("OCR_BATCH_PROCESSING", 1), ("OCR_BATCH_REVIEW_READY", 1),
+                      ("OCR_EVENT_MISMATCH_ACKNOWLEDGED", 1), ("OCR_BATCH_VALID_CONFIRMED", 1),
+                      ("OCR_BATCH_COMMITTED", 1)):
+        assert len(audits(db, action, bid)) == n, action
+    assert len(audits(db, "OCR_RECORD_CORRECTED", fixed["ocr_record_id"])) == 1
+    assert sum(len(audits(db, "OCR_RECORD_CONFIRMED", r["ocr_record_id"])) for r in recs) == 4
+    assert sum(len(audits(db, "OCR_RECORD_DISMISSED", r["ocr_record_id"])) for r in recs) == 2
+    assert sum(len(audits(db, "LEDGER_AWARD_CREATED", a.ledger_id)) for a in awards.values()) == 4
+
+    # 12. the student sees the award on their own record
+    mine = api.get(f"/students/{KARTHIK}", headers=as_("student5@vtu.edu.in")).json()
+    assert Decimal(mine["earned_points"]) == karthik_before + Decimal("7.50")
+    assert (CLOUD, "BULK_APPROVAL") in [(l["event_name"], l["source_type"]) for l in mine["ledger"]]
+    assert api.post(f"/ocr/batches/{bid}/commit", headers=as_(DEAN)).status_code == 409    # never twice
 
 
 # --- performance (printed with -s; no thresholds) ----------------------------------------------------------------------

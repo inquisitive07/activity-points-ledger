@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 class LoginIn(BaseModel):
-    email: str = Field(min_length=3, max_length=150)
+    email: str = Field(min_length=3, max_length=150)      # a college email, or a USN for a student account
     password: str = Field(min_length=1, max_length=128)
 
 
@@ -180,9 +180,14 @@ class ClubAccountabilityOut(BaseModel):
 # --- point requests ---------------------------------------------------------------------------------------------
 
 class RequestIn(BaseModel):
-    """usn and submitted_by come from the signed-in student's account, never from the body."""
+    """usn and submitted_by come from the signed-in student's account, never from the body.
+
+    The event is either a registered one (event_id) or, for a NEW_ACTIVITY claim only, a name typed by the student
+    (claimed_event_name) for an activity that is not registered. Exactly one of the two. A typed name never creates
+    an EVENT and is never matched to one automatically."""
     model_config = ConfigDict(extra="forbid")
-    event_id: int
+    event_id: int | None = None
+    claimed_event_name: str | None = Field(default=None, max_length=200)
     request_type: Literal["NEW_ACTIVITY", "MISSING_FROM_LIST", "CORRECTION"]
     claimed_points: Points
     reason: str = Field(max_length=2000)
@@ -196,10 +201,26 @@ class RequestIn(BaseModel):
             raise ValueError("reason must be at least 3 characters")
         return v
 
+    @field_validator("claimed_event_name", mode="before")
+    @classmethod
+    def event_name_clean(cls, v):
+        if v is None:
+            return None
+        v = " ".join(str(v).split())
+        if len(v) < 3:
+            raise ValueError("enter the event name (at least 3 characters)")
+        return v
+
     @model_validator(mode="after")
     def correction_link(self):
         if (self.request_type == "CORRECTION") != (self.correction_of_ledger_id is not None):
             raise ValueError("correction_of_ledger_id is required for CORRECTION and only for CORRECTION")
+        if (self.event_id is None) == (self.claimed_event_name is None):
+            raise ValueError("choose a registered event (event_id) or enter the event name (claimed_event_name), "
+                             "not both")
+        if self.claimed_event_name is not None and self.request_type != "NEW_ACTIVITY":
+            raise ValueError("an event name can be entered only for a new activity claim; missing-from-list and "
+                             "correction requests concern a registered event")
         return self
 
 
@@ -224,16 +245,20 @@ class ClubReviewIn(_ReviewIn):
 
 
 class DeanReviewIn(_ReviewIn):
-    """There is no RESOLVED action: RESOLVED is set only by a committed signed-list (OCR) workflow."""
+    """There is no RESOLVED action: RESOLVED is set only by a committed signed-list (OCR) workflow.
+    event_id: only when approving a claim that names an unregistered event (claimed_event_name), the registered event
+    the Dean links it to; the award is written for that event."""
     action: Literal["APPROVE", "REJECT"]
+    event_id: int | None = None
 
 
 class RequestOut(BaseModel):
     request_id: int
     usn: str
     student_name: str
-    event_id: int
-    event_name: str
+    event_id: int | None                  # None: the student named an unregistered event (claimed_event_name)
+    event_name: str | None                # the registered event's name, when event_id is set
+    claimed_event_name: str | None = None  # the event name the student typed (kept after the Dean links an event)
     club_id: int | None
     request_type: str
     claimed_points: Decimal | None
@@ -296,9 +321,40 @@ class LedgerDocumentOut(BaseModel):
 
 # --- OCR ------------------------------------------------------------------------------------------------------------
 
+class OcrAssociationIn(BaseModel):
+    """The event/club the Dean associates with a signed list when OCR is started. A reference for review only: it
+    never creates an EVENT or CLUB, and the awarded event is always the document's own event tag.
+      event_mode  EXISTING: the event the document was uploaded for.  MANUAL: an event name typed by the Dean, for a
+                  list uploaded without an event (such a list can be reviewed but never confirmed or committed).
+      club_mode   UNSPECIFIED | EXISTING (club_id) | MANUAL (manual_club_name). For an event that belongs to a club,
+                  the club always comes from the event record."""
+    model_config = ConfigDict(extra="forbid")
+    event_mode: Literal["EXISTING", "MANUAL"]
+    manual_event_name: str | None = Field(default=None, max_length=200)
+    club_mode: Literal["UNSPECIFIED", "EXISTING", "MANUAL"] = "UNSPECIFIED"
+    club_id: int | None = None
+    manual_club_name: str | None = Field(default=None, max_length=150)
+
+    @field_validator("manual_event_name", "manual_club_name", mode="before")
+    @classmethod
+    def strip(cls, v):
+        return " ".join(v.split()) or None if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if (self.event_mode == "MANUAL") != (self.manual_event_name is not None):
+            raise ValueError("manual_event_name is required for event_mode MANUAL and not allowed otherwise")
+        if (self.club_mode == "EXISTING") != (self.club_id is not None):
+            raise ValueError("club_id is required for club_mode EXISTING and not allowed otherwise")
+        if (self.club_mode == "MANUAL") != (self.manual_club_name is not None):
+            raise ValueError("manual_club_name is required for club_mode MANUAL and not allowed otherwise")
+        return self
+
+
 class OcrBatchIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     document_id: int
+    association: OcrAssociationIn | None = None     # omitted: the document's previous batch's association, if any
 
 
 class OcrBatchOut(BaseModel):
@@ -319,9 +375,19 @@ class OcrBatchOut(BaseModel):
     error_message: str | None
     record_counts: dict[str, int]         # current number of records per validation_status
     issue_counts: dict[str, int]          # EXCEPTION records per issue code (see OcrRecordOut.issues)
+    reason_counts: dict[str, int]         # EXCEPTION records per reason group (validation.REASON_GROUPS), each once
     batch_warnings: list[dict]            # document-level warnings [{code, message, acknowledgeable}], never per record
     event_acknowledgment: dict | None     # the Dean's stored acknowledgment (who, when, why), if any
     event_acknowledgment_required: bool   # True while a REVIEW batch has a warning the Dean has not acknowledged
+    association: dict | None = None       # the Dean's event/club association (extracted_metadata["association"])
+    event_check_live: dict | None = None  # single-batch GET of a batch processed before report v2: the event/club
+                                          # report recomputed from its stored OCR text (display only; changes nothing)
+    same_file_batches: list[dict] | None = None  # single-batch GET: other batches of a document with the same SHA-256
+
+
+class OcrIssueOut(BaseModel):
+    code: str                             # e.g. UNKNOWN_USN (app/ocr/validation.py ISSUE_PREFIXES)
+    message: str                          # the exact reason, as validation wrote it
 
 
 class OcrRecordOut(BaseModel):
@@ -332,6 +398,8 @@ class OcrRecordOut(BaseModel):
     extracted_usn: str | None
     matched_student_usn: str | None
     matched_student_name: str | None
+    matched_student_department: str | None        # department_code of the matched student's `student` row
+    matched_student_department_name: str | None
     extracted_name: str | None
     extracted_points: Decimal | None
     confidence_score: Decimal | None
@@ -339,6 +407,9 @@ class OcrRecordOut(BaseModel):
     validation_status: str
     validation_message: str | None
     issues: list[str]                     # issue codes derived from validation_message, e.g. UNKNOWN_USN
+    issue_details: list[OcrIssueOut]      # the same issues, each with its exact reason
+    confirm_mode: str = "NORMAL"          # NORMAL | OVERRIDE (warnings only) | BLOCKED (resolve first) | DECIDED
+    blocking_issues: list[str] = []       # the issues that prevent confirmation, even with an override
 
 
 class OcrRecordPatch(BaseModel):
@@ -365,8 +436,12 @@ class OcrRecordPatch(BaseModel):
 
 
 class OcrReviewIn(BaseModel):
+    """Comment for confirm / dismiss / reopen. Confirming a record that has warnings needs override=true, the warning
+    codes the Dean acknowledged (they must equal the record's current warnings) and a reason in comment."""
     model_config = ConfigDict(extra="forbid")
     comment: str | None = Field(default=None, max_length=2000)
+    override: bool = False
+    acknowledged_warnings: list[str] | None = Field(default=None, max_length=30)
 
     @field_validator("comment", mode="before")
     @classmethod
@@ -396,6 +471,52 @@ class OcrAcknowledgeIn(BaseModel):
 
 class OcrConfirmValidOut(BaseModel):
     """Result of confirming every VALID record of a batch at once."""
+    batch: OcrBatchOut
+    records_confirmed: int
+    confirmed_record_ids: list[int]
+
+
+class OcrBulkIn(BaseModel):
+    """Records selected for bulk confirmation (the preview takes the selection; the confirm takes the records the
+    Dean accepted in the preview)."""
+    model_config = ConfigDict(extra="forbid")
+    record_ids: list[int] = Field(min_length=1, max_length=500)
+    comment: str | None = Field(default=None, max_length=2000)
+    # Bulk override (confirm only): the selected records the Dean explicitly overrides, the warning codes acknowledged
+    # for each of them (they must equal each record's current warnings) and one shared reason for all of them.
+    override_record_ids: list[int] = Field(default_factory=list, max_length=500)
+    acknowledged_warnings: dict[int, list[str]] = Field(default_factory=dict, max_length=500)
+    override_reason: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("record_ids", "override_record_ids")
+    @classmethod
+    def unique(cls, v):
+        return list(dict.fromkeys(v))
+
+    @field_validator("override_reason", mode="before")
+    @classmethod
+    def strip_reason(cls, v):
+        return _clean(v)
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def strip(cls, v):
+        return _clean(v)
+
+
+class OcrBulkPreviewOut(BaseModel):
+    """Read-only classification of a selection: eligible records, and excluded ones with their reasons."""
+    ocr_batch_id: int
+    total_selected: int
+    batch_blocker: str | None             # set when nothing of this batch can be confirmed right now
+    eligible: list[dict]                  # normal confirmation (no problem)
+    override_required: list[dict] = []    # reviewable warnings only; each with warnings [{code, message}] and issues
+    excluded: list[dict]                  # each with category (IDENTITY | INTEGRITY | UNAVAILABLE | PAUSED), groups
+                                          # (reason groups) and reasons [{code, message}]
+    summary: dict[str, int]               # {"eligible", "override_required", <category>, <reason group>: n, ...}
+
+
+class OcrBulkConfirmOut(BaseModel):
     batch: OcrBatchOut
     records_confirmed: int
     confirmed_record_ids: list[int]
@@ -431,3 +552,162 @@ class AuditPageOut(BaseModel):
     total: int                            # rows matching the filters, ignoring limit/offset
     limit: int
     offset: int
+
+
+# --- reference-roster evaluation (app/ocr/roster.py; Dean-only, read-only) ---------------------------------------------
+
+class RosterDepartmentOut(BaseModel):
+    program_id: str
+    students: int
+
+
+class RosterOut(BaseModel):
+    """What the Dean needs to choose a filter. Counts only: the roster itself is never sent."""
+    configured: bool
+    admission_year: int | None = None
+    total_students: int = 0
+    departments: list[RosterDepartmentOut] = []
+    stats: dict | None = None             # loader statistics (counts only)
+
+
+class RosterCandidateOut(BaseModel):
+    usn: str
+    name: str
+    program_id: str
+    differences: list[dict]               # [{position, read, roster}]
+    name_similarity: float
+
+
+class RosterRowOut(BaseModel):
+    ocr_record_id: int
+    page_number: int
+    row_number: int | None
+    extracted_usn: str | None             # exactly as OCR read it
+    extracted_name: str | None            # exactly as OCR read it (or as the Dean corrected the name)
+    validation_status: str                # the official review status, shown only; the roster check never changes it
+    normalized_usn: str | None
+    normalization: list[str]
+    category: str
+    flags: list[str]
+    roster_usn: str | None
+    roster_name: str | None
+    roster_program_id: str | None
+    name_check: str | None
+    name_similarity: float | None
+    candidates: list[RosterCandidateOut]
+    duplicate_of: list[int]
+    admission_year_read: int | None
+    id_format: str | None
+    needs_review: bool
+
+
+class RosterMatchOut(BaseModel):
+    ocr_batch_id: int
+    admission_year: int
+    program_id: str | None
+    summary: dict
+    rows: list[RosterRowOut]
+
+
+# --- Dean student import (app/services/student_import.py, app/services/program_mapping.py) ------------------------------
+
+class ImportIssueOut(BaseModel):
+    code: str
+    message: str
+
+
+class ImportRowOut(BaseModel):
+    line: int                              # line in the CSV (the header is line 1)
+    usn: str
+    name: str
+    email: str
+    program_id: str
+    admission_year: int | None
+    entry_type: str
+    student_status: str
+    current_semester: int | None
+    department_code: str | None
+    department_name: str | None
+    action: str                            # see student_import.ACTIONS; only NEW rows are imported
+    problems: list[ImportIssueOut]
+    warnings: list[ImportIssueOut]
+    differences: list[str]                 # fields that differ from the registered student (never overwritten)
+
+
+class ImportProgramOut(BaseModel):
+    program_id: str
+    rows: int
+    department_code: str | None
+    department_name: str | None
+    department_exists: bool
+    creates_department: bool
+    status: str                            # VERIFIED, UNVERIFIED, NO_DEPARTMENT, CONFLICT, NOT_IN_MAPPING
+    note: str | None
+
+
+class ImportDepartmentOut(BaseModel):
+    department_code: str
+    department_name: str
+
+
+class StudentImportPreviewOut(BaseModel):
+    file_sha256: str                       # send back to /students/import/commit with the same file
+    preview_digest: str                    # ... and this: the exact row outcomes that were shown
+    counts: dict[str, int]
+    programs: list[ImportProgramOut]
+    departments_to_create: list[ImportDepartmentOut]
+    rows: list[ImportRowOut]
+
+
+class StudentImportResultOut(BaseModel):
+    import_id: int                         # the audit_id of the STUDENTS_IMPORTED entry
+    audit_action: str
+    file_sha256: str
+    students_created: int
+    existing_skipped: int
+    duplicates_skipped: int
+    rows_rejected: int
+    departments_created: list[str]
+    students_created_by_department: dict[str, int]
+    counts: dict[str, int]
+    programs: list[ImportProgramOut]
+
+
+class ProgramMappingOut(BaseModel):
+    program_id: str
+    department_code: str | None
+    department_name: str | None
+    new_department: bool                   # the proposal asks for a new department
+    department_exists: bool
+    creates_department: bool               # approved and an import would create the department
+    status: str                            # VERIFIED, UNVERIFIED, NO_DEPARTMENT, CONFLICT
+    problems: list[str]
+    proposal_digest: str                   # send back to approve exactly this proposal
+    note: str | None
+    verified_by: str | None
+    verified_at: datetime | None
+    approval_outdated: bool                # approved before, but the proposal has changed since
+    registered_students: int               # students registered in the department now (from the student table)
+    roster_students: int | None            # students of this PROGRAM ID in the reference roster, if configured
+
+
+class ProgramMappingListOut(BaseModel):
+    source: str                            # the proposals file's name
+    roster_configured: bool
+    programs: list[ProgramMappingOut]
+
+
+class ProgramMappingApproveIn(BaseModel):
+    program_id: str = Field(min_length=1, max_length=300)
+    proposal_digest: str = Field(min_length=64, max_length=64)
+
+
+class ProgramMappingRevokeIn(BaseModel):
+    program_id: str = Field(min_length=1, max_length=300)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class DepartmentOut(BaseModel):
+    department_code: str
+    department_name: str
+    students: int                          # registered students, counted from the student table

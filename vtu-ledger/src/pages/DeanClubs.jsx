@@ -1,9 +1,11 @@
 import { useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
-import { formatDateTime, formatPoints, statusLabel } from '../utils/format.js';
-import { Page, Card, Stat, Badge, Table, row, Loading, ErrorState, GHOST, INPUT } from '../components/ui.jsx';
-import { ReviewNote, StudentCell } from '../components/Review.jsx';
+import { formatDateTime, formatPoints } from '../utils/format.js';
+import { Page, Card, Badge, Table, row, Loading, ErrorState, StatGroup, FilterBar, GHOST, GHOST_SM, INPUT, SELECTED } from '../components/ui.jsx';
+import { Drawer } from '../components/Drawer.jsx';
+import { RequestCell, RequestStage, StudentCell } from '../components/Review.jsx';
 import { ISSUE_TYPES } from '../domain.js';
 
 /** Which requests each accountability column covers (app/routers/events.py: accountability). */
@@ -23,65 +25,57 @@ export default function DeanClubs() {
   const requests = useApi(({ signal }) => api.get('/requests', { signal }), []);
   const [club, setClub] = useState(null);
   const [bucket, setBucket] = useState('');
-  const rows = acc.data || [];
+  const rows = (acc.data || []).slice().sort((a, b) => b.open_club_issues - a.open_club_issues || a.club_name.localeCompare(b.club_name));
   const total = (k) => rows.reduce((n, c) => n + c[k], 0);
   const issues = (requests.data || [])
     .filter((r) => club && r.club_id === club.club_id && ISSUE_TYPES.includes(r.request_type))
-    .filter((r) => !bucket || BUCKETS[bucket].statuses.includes(r.status));
+    .filter((r) => !bucket || BUCKETS[bucket].statuses.includes(r.status))
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   const refresh = () => { acc.reload(); requests.reload(); };
+  const count = (n, tone) => <Badge s={String(n)} tone={n ? tone : 'mute'} dot={false} />;
 
   return (
-    <Page title="Club Accountability" sub="Missing-from-list and correction requests per club, counted live from request status.">
+    <Page title="Club accountability" sub="Missing-from-list and correction requests per club, counted live from request status."
+      actions={<button type="button" className={GHOST} onClick={refresh} disabled={acc.loading}><RefreshCw size={15} aria-hidden="true" />{acc.loading ? 'Refreshing…' : 'Refresh'}</button>}>
       {acc.error && <ErrorState error={acc.error} onRetry={acc.reload} />}
       {acc.loading && !acc.data ? <Loading label="Loading accountability…" /> : (
         <>
-          <div className="grid grid-cols-3 gap-3 mb-4">
-            <Stat n={total('open_club_issues')} label="Open club issues (all clubs)" tone={total('open_club_issues') ? 'text-brandl' : 'text-ok'} />
-            <Stat n={total('pending_dean_issues')} label="Issues pending Dean" tone="text-blue-800" />
-            <Stat n={total('resolved_issues')} label="Resolved issues" tone="text-ok" />
-          </div>
-          <Card>
-            <div className="flex justify-end mb-2">
-              <button type="button" className={GHOST} onClick={refresh} disabled={acc.loading}>{acc.loading ? 'Refreshing…' : 'Refresh'}</button>
-            </div>
-            <Table cols={['Club', 'Open club issues', 'Pending Dean', 'Resolved', '']} empty="No clubs."
+          <StatGroup cols="grid-cols-1 sm:grid-cols-3" items={[
+            { label: 'Open club issues', value: total('open_club_issues'), hint: 'Waiting for club review', tone: total('open_club_issues') ? 'warn' : 'ok' },
+            { label: 'Issues pending your decision', value: total('pending_dean_issues'), hint: 'Verified by the club' },
+            { label: 'Resolved issues', value: total('resolved_issues'), tone: 'ok' },
+          ]} />
+          <Card title="Clubs" sub="Clubs with open issues are listed first.">
+            <Table cols={['Club', 'Open', { label: 'Pending Dean', className: 'hidden sm:table-cell' }, { label: 'Resolved', className: 'hidden sm:table-cell' }, { label: '', key: 'a' }]} empty="No clubs."
               rows={rows.map((c) => row(c.club_id, [
-                <span className="font-medium">{c.club_name}</span>,
-                <Badge s={String(c.open_club_issues)} tone={c.open_club_issues ? 'err' : 'ok'} />,
-                <Badge s={String(c.pending_dean_issues)} tone={c.pending_dean_issues ? 'info' : 'mute'} />,
-                <Badge s={String(c.resolved_issues)} tone="ok" />,
-                <button type="button" className={GHOST} onClick={() => { setClub(club?.club_id === c.club_id ? null : c); setBucket(''); }}>
-                  {club?.club_id === c.club_id ? 'Hide' : 'View issues'}
-                </button>,
-              ], club?.club_id === c.club_id ? 'bg-soft/20' : c.open_club_issues ? 'bg-amber-50' : ''))} />
+                <span className="font-medium text-ink">{c.club_name}</span>,
+                count(c.open_club_issues, 'warn'),
+                count(c.pending_dean_issues, 'info'),
+                count(c.resolved_issues, 'ok'),
+                <div className="flex justify-end"><button type="button" className={GHOST_SM} onClick={() => { setClub(c); setBucket(''); }}>View issues<span className="sr-only"> for {c.club_name}</span></button></div>,
+              ], club?.club_id === c.club_id ? SELECTED : ''))} />
           </Card>
         </>
       )}
-      {club && (
-        <Card title={`Issues · ${club.club_name}`}>
-          <div className="flex flex-wrap gap-2 mb-2 items-center">
-            <select className={`${INPUT} max-w-[18rem]`} value={bucket} onChange={(e) => setBucket(e.target.value)} aria-label="Issue status">
-              <option value="">All issue requests</option>
-              {Object.entries(BUCKETS).map(([k, b]) => <option key={k} value={k}>{b.label}</option>)}
-            </select>
-            <span className="text-xs text-mute">Counts above come from the accountability endpoint; withdrawn requests are listed for context but not counted.</span>
-          </div>
-          {requests.error && <ErrorState error={requests.error} title="Could not load requests" onRetry={requests.reload} />}
-          {requests.loading && !requests.data ? <Loading label="Loading requests…" /> : (
-            <Table cols={['ID', 'Student', 'Event', 'Type', 'Claimed', 'Status', 'Club review', 'Dean decision', 'Updated']}
-              empty="No issue requests in this view."
-              rows={issues.map((r) => row(r.request_id, [
-                `#${r.request_id}`, <StudentCell request={r} />, r.event_name,
-                <span className="whitespace-nowrap">{statusLabel(r.request_type)}</span>,
-                formatPoints(r.claimed_points),
-                <Badge s={r.status} />,
-                <ReviewNote at={r.club_reviewed_at} comment={r.club_review_comment} none="Not club-reviewed" />,
-                <ReviewNote at={r.dean_decided_at} comment={r.dean_decision_comment} />,
-                <span className="text-xs whitespace-nowrap">{formatDateTime(r.updated_at)}</span>,
-              ]))} />
-          )}
-        </Card>
-      )}
+      <Drawer open={!!club} onClose={() => setClub(null)} size="xl" title={club ? `Issues · ${club.club_name}` : ''}
+        sub={club ? `${club.open_club_issues} open · ${club.pending_dean_issues} pending Dean · ${club.resolved_issues} resolved` : null}>
+        <FilterBar>
+          <select className={`${INPUT} w-full sm:w-72`} value={bucket} onChange={(e) => setBucket(e.target.value)} aria-label="Issue status">
+            <option value="">All issue requests</option>
+            {Object.entries(BUCKETS).map(([k, b]) => <option key={k} value={k}>{b.label}</option>)}
+          </select>
+        </FilterBar>
+        <p className="text-xs text-mute">Counts come from the accountability endpoint. Withdrawn requests are listed for context but not counted.</p>
+        {requests.error && <ErrorState error={requests.error} title="Could not load requests" onRetry={requests.reload} />}
+        {requests.loading && !requests.data ? <Loading label="Loading requests…" /> : (
+          <Table cols={['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, { label: 'Claimed', className: 'hidden sm:table-cell' }, 'Progress', { label: 'Updated', className: 'hidden lg:table-cell' }]}
+            empty="No issue requests in this view."
+            rows={issues.map((r) => row(r.request_id, [
+              <RequestCell request={r} />, <StudentCell request={r} />, r.event_name, formatPoints(r.claimed_points),
+              <RequestStage request={r} />, <span className="whitespace-nowrap text-xs">{formatDateTime(r.updated_at)}</span>,
+            ]))} />
+        )}
+      </Drawer>
     </Page>
   );
 }

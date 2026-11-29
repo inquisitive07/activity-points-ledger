@@ -369,7 +369,7 @@ def test_the_engine_receives_preprocessed_page_arrays(base):
     data = dfx.png(dfx.skewed(base, 2.5))
     result = ex.extract(data, "image/png")
     (sent,) = ex._engine.received
-    assert isinstance(sent, list) and len(sent) == 1 and sent[0].ndim == 3
+    assert not isinstance(sent, (list, str)) and sent.ndim == 3          # one processed page array
     assert [(r.usn, r.name, r.points) for r in result.rows] == [("1RV22CD033", "Neha Patil", "10"),
                                                                 ("1RV22EC008", "Ishita Rao", "12")]
 
@@ -391,12 +391,37 @@ def test_multi_page_pdf_is_preprocessed_page_by_page(base):
     pages = [base, dfx.skewed(base, 2.5), dfx.faded(base, 0.3)]
     ex = extractor()
     result = ex.extract(dfx.pdf(pages), "application/pdf")
-    (sent,) = ex._engine.received
-    assert len(sent) == 3 and result.pages_processed == 3
+    sent = ex._engine.received
+    assert len(sent) == 3 and all(page.ndim == 3 for page in sent)      # one engine call per page
+    assert result.pages_processed == 3
     record = result.metadata["preprocessing"]
     assert [p["page"] for p in record["pages"]] == [1, 2, 3]
     assert [bool(p["applied"]) for p in record["pages"]] == [False, True, True]       # the clean page is left alone
     assert "deskew" in record["pages"][1]["applied"] and any(o.startswith("contrast") for o in record["pages"][2]["applied"])
+
+
+def test_progress_is_reported_after_every_page_and_can_stop_the_run(base):
+    pages = [base, dfx.skewed(base, 2.5), base]
+    calls = []
+    result = extractor().extract(dfx.pdf(pages), "application/pdf", progress=lambda done, total: calls.append((done, total)))
+    assert calls == [(1, 3), (2, 3), (3, 3)] and result.pages_processed == 3
+
+    class Stop(Exception):
+        pass
+
+    def stop_after_first(done, total):
+        raise Stop()
+
+    ex = extractor()
+    with pytest.raises(Stop):                                  # passed on unchanged, not turned into ExtractionError
+        ex.extract(dfx.pdf(pages), "application/pdf", progress=stop_after_first)
+    assert len(ex._engine.received) == 1                       # pages 2 and 3 were never recognised
+
+
+def test_progress_without_preprocessing(base):
+    calls = []
+    extractor(preprocess=False).extract(dfx.png(base), "image/png", progress=lambda d, t: calls.append((d, t)))
+    assert calls == [(1, 1)]
 
 
 def test_preprocessing_can_be_switched_off(base):

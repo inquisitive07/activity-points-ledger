@@ -1,7 +1,8 @@
 """Schema checks that need no database.
 
-1. The models define exactly the 14 tables and 117 attributes of CLAUDE.md Section 5 / 18.1.
-2. The baseline migration and the models produce the same DDL. The migration is rendered with Alembic's offline
+1. The models define exactly the 14 tables of CLAUDE.md Section 5 and their attributes: the 117 of 18.1 plus
+   point_request.claimed_event_name (owner-approved 2026-11-29, migration v2_0002), 118 in all.
+2. The migration chain (baseline plus later ALTERs, folded into the tables) and the models produce the same DDL. The migration is rendered with Alembic's offline
    mode (`upgrade --sql`), the models with a mock engine; both are compiled by SQLAlchemy's PostgreSQL compiler,
    so any difference in a column, type, nullability, default, constraint or index shows up as a text difference.
 """
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 SPEC_ATTRIBUTE_COUNTS = {
     "department": 2, "student": 8, "user_account": 9, "point_requirement": 2, "club": 3, "event": 13,
-    "document": 11, "ocr_batch": 12, "ocr_record": 12, "point_request": 17, "point_request_document": 3,
+    "document": 11, "ocr_batch": 12, "ocr_record": 12, "point_request": 18, "point_request_document": 3,
     "point_ledger": 12, "point_ledger_document": 4, "audit_log": 9,
 }
 
@@ -44,6 +45,27 @@ def split_top_level(body: str) -> list[str]:
     return items
 
 
+def fold_alter(out: dict, s: str) -> bool:
+    """Apply a later migration's ALTER TABLE to the folded CREATE TABLE items, as if the table had been created with
+    it. Only the forms the migrations use are understood; anything else stays a separate statement (and fails the
+    comparison, which is the point)."""
+    m = re.match(r"ALTER TABLE (\w+) (.*)$", s)
+    if not m or ("table", m.group(1)) not in out:
+        return False
+    items, change = out[("table", m.group(1))], m.group(2)
+    if (add := re.match(r"ADD COLUMN (.*)$", change)):
+        items.append(add.group(1))
+    elif (null := re.match(r"ALTER COLUMN (\w+) DROP NOT NULL$", change)):
+        [col] = [i for i in items if i.split()[0] == null.group(1)]
+        items[items.index(col)] = col.replace(" NOT NULL", "")
+    elif (check := re.match(r"ADD CONSTRAINT (\w+) CHECK (.*)$", change)):
+        items.append(f"CONSTRAINT {check.group(1)} CHECK {check.group(2)}")
+    else:
+        return False
+    items.sort()
+    return True
+
+
 def normalise(statements: list[str]) -> dict:
     """Map each DDL statement to a comparable key/value. Column order inside a table does not matter."""
     out = {}
@@ -54,7 +76,7 @@ def normalise(statements: list[str]) -> dict:
         m = re.match(r"CREATE TABLE (\w+) \((.*)\)$", s)
         if m:
             out[("table", m.group(1))] = sorted(split_top_level(m.group(2)))
-        else:
+        elif not fold_alter(out, s):
             out[("stmt", s)] = True
     return out
 
@@ -87,7 +109,7 @@ def migration_ddl(sql: str) -> list[str]:
 def test_exactly_14_tables_with_the_specified_attributes():
     counts = {name: len(table.columns) for name, table in Base.metadata.tables.items()}
     assert counts == SPEC_ATTRIBUTE_COUNTS
-    assert sum(counts.values()) == 117
+    assert sum(counts.values()) == 118
 
 
 def test_view_is_not_registered_as_a_table():

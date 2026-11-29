@@ -28,6 +28,7 @@ def test_accepts_only_the_docker_test_database(url):
 @pytest.mark.parametrize("url, reason", [
     (f"{PG}localhost:5433/vtu_ledger", "the app database"),
     (f"{PG}db:5432/vtu_ledger", "the app database inside Compose"),
+    (f"{PG}db:5432/vtu_ledger_frontend", "the frontend integration database"),
     (f"{PG}localhost:5433/postgres", "maintenance database"),
     (f"{PG}localhost:5433/template1", "template database"),
     (f"{PG}localhost:5433/vtu_ledger_testing", "does not end in _test"),
@@ -74,7 +75,7 @@ def test_head_check_rejects_other_histories():
     class Fake:
         def __init__(self, heads): self.heads = heads
         def get_heads(self): return self.heads
-    for heads in (["0002"], ["v2_0001", "0002"], []):
+    for heads in (["0002"], ["v2_0001", "0002"], ["v2_0001"], []):
         with pytest.raises(UnsafeTestDatabase):
             check_head(Fake(heads))
 

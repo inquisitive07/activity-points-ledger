@@ -1,191 +1,226 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { CalendarPlus, CheckCircle2, ClipboardCheck, History } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { api } from '../api/client.js';
 import { CLUB_DOCUMENT_TYPES, defaultEventDocumentType } from '../api/documents.js';
 import { useApi } from '../hooks/useApi.js';
-import { formatDateTime, formatPoints, statusLabel } from '../utils/format.js';
-import { Page, Card, Stat, Badge, Table, row, Loading, ErrorState, BTN, GHOST, INPUT } from '../components/ui.jsx';
+import { useParam } from '../hooks/useParam.js';
+import { formatDate, formatDateTime, formatPoints, statusLabel } from '../utils/format.js';
+import { Page, Card, Badge, Table, row, Loading, ErrorState, EmptyState, StatGroup, FilterBar, SearchInput, Pager, usePaged, BTN, GHOST, GHOST_SM, INPUT, LINK, SELECTED } from '../components/ui.jsx';
+import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
+import { Drawer, DrawerSection } from '../components/Drawer.jsx';
 import { DocumentList } from '../components/Documents.jsx';
-import { EVENT_STATUSES, STATUS_LEGEND, EventDocumentUpload, EventForm, EventTable, useEventTransition } from '../components/Events.jsx';
-import { ReviewCell, ReviewNote, StudentCell, useRequestReview } from '../components/Review.jsx';
+import { EVENT_STATUSES, EventsWorkspace } from '../components/Events.jsx';
+import { RequestCell, RequestEvent, RequestFacts, RequestStage, RequestTimeline, ReviewPanel, StudentCell, requestEventText, useRequestReview } from '../components/Review.jsx';
 import { ISSUE_TYPES, REQUEST_TYPES } from '../domain.js';
 
-const REQUEST_STATUSES = ['PENDING_CLUB', 'PENDING_DEAN', 'APPROVED', 'RESOLVED', 'REJECTED', 'WITHDRAWN'];
-
 const useClubEvents = () => useApi(({ signal }) => api.get('/events', { signal }), []);
+const byOldest = (a, b) => a.created_at.localeCompare(b.created_at);
 
-// --- dashboard --------------------------------------------------------------------------------------------------
+// --- dashboard -------------------------------------------------------------------------------------------------------
 
 /** Counts are derived from GET /events and GET /requests (already restricted to the lead's club by the API). */
 export function ClubDashboard() {
   const { user } = useAuth();
   const events = useClubEvents();
   const requests = useApi(({ signal }) => api.get('/requests', { signal }), []);
-  const evs = events.data || [], reqs = requests.data || [];
-  const count = (pred) => reqs.filter(pred).length;
-  const openIssues = count((r) => r.status === 'PENDING_CLUB' && ISSUE_TYPES.includes(r.request_type));
-  const newPending = count((r) => r.status === 'PENDING_CLUB' && r.request_type === 'NEW_ACTIVITY');
+  const evs = events.data || [];
+  const reqs = requests.data || [];
+  const pending = reqs.filter((r) => r.status === 'PENDING_CLUB').sort(byOldest);
+  const openIssues = pending.filter((r) => ISSUE_TYPES.includes(r.request_type)).length;
+  const reviewed = reqs.filter((r) => r.club_reviewed_at).sort((a, b) => b.club_reviewed_at.localeCompare(a.club_reviewed_at)).slice(0, 5);
+  const live = evs.filter((e) => ['PUBLISHED', 'COMPLETED'].includes(e.event_status)).sort((a, b) => b.event_date.localeCompare(a.event_date));
+  const drafts = evs.filter((e) => e.event_status === 'DRAFT');
+  const loadingAll = (events.loading && !events.data) || (requests.loading && !requests.data);
+  const club = user.club_name || 'Club';
 
   return (
-    <Page title={`${user.club_name || 'Club'} — Dashboard`} sub="Live counts for your club's events and student requests.">
+    <Page title={`${club}`} sub="What needs your review, and how your club's events are doing."
+      actions={<>
+        <Link to="/club/events?new=1" className={GHOST}><CalendarPlus size={16} aria-hidden="true" />Create event</Link>
+        <Link to="/club/queue" className={BTN}><ClipboardCheck size={16} aria-hidden="true" />Verification queue</Link>
+      </>}>
       {events.error && <ErrorState error={events.error} title="Could not load events" onRetry={events.reload} />}
       {requests.error && <ErrorState error={requests.error} title="Could not load requests" onRetry={requests.reload} />}
-      {(events.loading && !events.data) || (requests.loading && !requests.data) ? <Loading label="Loading your club's activity…" /> : (
+      {loadingAll ? <Loading label="Loading your club's activity…" /> : (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
-            <Stat n={openIssues} label="Open club issues (missing from list / correction)" tone={openIssues ? 'text-brandl' : 'text-ok'} />
-            <Stat n={newPending} label="New activity claims awaiting your review" tone={newPending ? 'text-amber-800' : 'text-ok'} />
-            <Stat n={count((r) => r.status === 'PENDING_DEAN')} label="Verified, pending Dean approval" tone="text-blue-800" />
-            <Stat n={count((r) => r.status === 'APPROVED')} label="Approved" tone="text-ok" />
-            <Stat n={count((r) => r.status === 'RESOLVED')} label="Resolved by signed list" tone="text-ok" />
-            <Stat n={count((r) => r.status === 'REJECTED')} label="Rejected" tone="text-brandl" />
-          </div>
-          <div className="flex flex-wrap gap-2 mb-4">
-            <Link to="/club/queue" className={BTN}>Verification queue ({openIssues + newPending})</Link>
-            <Link to="/club/events" className={GHOST}>Manage events</Link>
-          </div>
-          <div className="grid md:grid-cols-2 gap-4">
-            <Card title="Events by status">
-              {evs.length ? (
-                <Table cols={['Status', 'Events']} rows={EVENT_STATUSES.map((s) => row(s, [<Badge s={s} />, evs.filter((e) => e.event_status === s).length]))} />
-              ) : <p className="text-sm text-mute">Your club has no events yet. <Link to="/club/events" className="text-brand underline">Create one</Link>.</p>}
+          <StatGroup items={[
+            { label: 'Awaiting your review', value: pending.length, tone: pending.length ? 'warn' : 'ok', hint: `${openIssues} missing-from-list or correction`, to: '/club/queue' },
+            { label: 'Forwarded to the Dean', value: reqs.filter((r) => r.status === 'PENDING_DEAN').length, hint: 'Verified, awaiting decision' },
+            { label: 'Approved or resolved', value: reqs.filter((r) => ['APPROVED', 'RESOLVED'].includes(r.status)).length, tone: 'ok' },
+            { label: 'Events open to students', value: live.length, hint: `${drafts.length} draft(s)`, to: '/club/events' },
+          ]} />
+
+          <div className="grid gap-6 lg:grid-cols-3">
+            <Card title="Needs your attention" sub="Oldest first. Verify or reject each request; only the Dean awards points." className="lg:col-span-2"
+              actions={pending.length > 0 && <Link to="/club/queue" className={`${LINK} text-sm`}>Open queue</Link>}>
+              {!pending.length ? (
+                <EmptyState icon={CheckCircle2} title="Your queue is clear">New requests for your club's events appear here.</EmptyState>
+              ) : (
+                <ul className="-my-2 divide-y divide-line">
+                  {pending.slice(0, 5).map((r) => (
+                    <li key={r.request_id} className="flex flex-wrap items-center gap-3 py-3 sm:flex-nowrap">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-ink">{r.student_name} <span className="font-mono text-xs font-normal text-mute">{r.usn}</span></div>
+                        <div className="truncate text-xs text-mute">{requestEventText(r)} · {statusLabel(r.request_type)} · {formatPoints(r.claimed_points)} points · submitted {formatDateTime(r.created_at)}</div>
+                      </div>
+                      <Link to={`/club/queue?request=${r.request_id}`} className={GHOST_SM}>Review<span className="sr-only"> request {r.request_id}</span></Link>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {pending.length > 5 && <p className="mt-3 text-xs text-mute">And {pending.length - 5} more in the queue.</p>}
             </Card>
-            <Card title="Requests by status and type">
-              {reqs.length ? (
-                <Table cols={['Status', ...REQUEST_TYPES.map(statusLabel), 'Total']}
-                  rows={REQUEST_STATUSES.map((s) => row(s, [
-                    <Badge s={s} />,
-                    ...REQUEST_TYPES.map((t) => count((r) => r.status === s && r.request_type === t)),
-                    <b>{count((r) => r.status === s)}</b>,
-                  ], s === 'PENDING_CLUB' ? 'bg-amber-50' : ''))} />
-              ) : <p className="text-sm text-mute">No student requests for your club's events yet.</p>}
+
+            <Card title="Your events" sub={EVENT_STATUSES.map((s) => `${evs.filter((e) => e.event_status === s).length} ${statusLabel(s).toLowerCase()}`).join(' · ')}
+              actions={<Link to="/club/events" className={`${LINK} text-sm`}>Manage</Link>}>
+              {!evs.length ? (
+                <EmptyState icon={CalendarPlus} title="No events yet" action={<Link to="/club/events?new=1" className={BTN}>Create an event</Link>} />
+              ) : (
+                <ul className="-my-2 divide-y divide-line">
+                  {[...drafts, ...live].slice(0, 5).map((e) => (
+                    <li key={e.event_id} className="flex items-center justify-between gap-3 py-3">
+                      <div className="min-w-0"><div className="truncate text-sm font-medium text-ink">{e.event_name}</div><div className="text-xs text-mute">{formatDate(e.event_date)}</div></div>
+                      <Badge s={e.event_status} />
+                    </li>
+                  ))}
+                </ul>
+              )}
             </Card>
           </div>
+
+          <Card title="Recently reviewed" actions={<Link to="/club/queue?tab=history" className={`${LINK} text-sm`}>Full history</Link>}>
+            {!reviewed.length ? <EmptyState icon={History} title="Nothing reviewed yet" /> : (
+              <Table cols={['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, 'Outcome', { label: 'Your comment', className: 'hidden lg:table-cell' }]}
+                rows={reviewed.map((r) => row(r.request_id, [
+                  <RequestCell request={r} />, <StudentCell request={r} />, <RequestEvent request={r} />, <RequestStage request={r} />,
+                  <span className="text-xs text-ink/80">{r.club_review_comment || <span className="text-mute">No comment</span>}</span>,
+                ]))} />
+            )}
+          </Card>
         </>
       )}
     </Page>
   );
 }
 
-// --- events -----------------------------------------------------------------------------------------------------
+// --- events ----------------------------------------------------------------------------------------------------------
 
 export function ClubEvents() {
   const { user } = useAuth();
-  const { data, error, loading, reload } = useClubEvents();
-  const [editing, setEditing] = useState(null);       // event being edited
-  const [docsFor, setDocsFor] = useState(null);       // event whose documents are open
-  const [docsKey, setDocsKey] = useState(0);
-  const transition = useEventTransition((e) => { if (editing?.event_id === e.event_id) setEditing(null); reload(); });
-
   return (
-    <Page title={`${user.club_name || 'Club'} — Events`} sub="Create events as drafts, publish them to students, then complete and close them.">
-      <Card title={editing ? `Edit · ${editing.event_name}` : 'Create event'}>
-        <EventForm key={editing ? `edit-${editing.event_id}` : 'create'} event={editing}
-          onSaved={() => { setEditing(null); reload(); }} onCancel={editing ? () => setEditing(null) : null} />
-      </Card>
-      <Card title="Your club's events">
-        <p className="text-xs text-mute mb-2">{STATUS_LEGEND}</p>
-        {error && <ErrorState error={error} onRetry={reload} />}
-        {loading && !data ? <Loading label="Loading events…" /> : (
-          <EventTable events={data || []} transition={transition} docsFor={docsFor} onDocs={setDocsFor}
-            onEdit={(e) => { setEditing(e); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-            empty="Your club has no events yet. Create one above." />
-        )}
-      </Card>
-      {docsFor && (
-        <Card title={`Documents · ${docsFor.event_name}`}>
-          <DocumentList key={docsFor.event_id} query={{ event_id: docsFor.event_id }} reloadKey={docsKey} empty="No documents are tagged to this event yet." />
-          <EventDocumentUpload key={docsFor.event_id} event={docsFor} types={CLUB_DOCUMENT_TYPES} defaultType={defaultEventDocumentType}
-            note="Upload club documents (attendance sheet, photo or report; PDF, JPEG or PNG up to 10 MB)" onUploaded={() => setDocsKey((k) => k + 1)} />
-        </Card>
-      )}
+    <Page title="Events" sub={`Create ${user.club_name || 'club'} events as drafts, publish them to students, then complete and close them.`}>
+      <EventsWorkspace title="Your club's events" createLabel="Create event" createTitle="Create event" canManage={() => true}
+        docTypes={CLUB_DOCUMENT_TYPES} docDefaultType={defaultEventDocumentType}
+        docNote="Attendance sheets, photos or reports for this event (PDF, JPEG or PNG, up to 10 MB). Uploading never awards points."
+        emptyText="Your club has no events yet. Create one to get started." />
     </Page>
   );
 }
 
-// --- verification queue -----------------------------------------------------------------------------------------
+// --- verification queue ----------------------------------------------------------------------------------------------
 
 export function ClubQueue() {
-  const [tab, setTab] = useState('pending');
+  const [tab, setTab] = useTabParam(['pending', 'history']);
+  const [requestParam, setRequestParam] = useParam('request');
   const [type, setType] = useState('');
   const [eventId, setEventId] = useState('');
+  const [q, setQ] = useState('');
   const events = useClubEvents();
-  const query = { status: tab === 'pending' ? 'PENDING_CLUB' : undefined, request_type: type, event_id: eventId };
-  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/requests', { signal, query }), [tab, type, eventId]);
-  const list = (data || []).filter((r) => (tab === 'pending' ? r.status === 'PENDING_CLUB' : r.status !== 'PENDING_CLUB'));
-  const [evidence, setEvidence] = useState(null);
+  const { data, error, loading, reload } = useApi(({ signal }) => api.get('/requests', { signal, query: { request_type: type, event_id: eventId } }), [type, eventId]);
+  const term = q.trim().toLowerCase();
+  const all = data || [];
+  const pendingAll = all.filter((r) => r.status === 'PENDING_CLUB');
+  const list = all
+    .filter((r) => (tab === 'pending' ? r.status === 'PENDING_CLUB' : r.status !== 'PENDING_CLUB'))
+    .filter((r) => !term || `${r.student_name} ${r.usn} ${r.event_name || ''} ${r.claimed_event_name || ''}`.toLowerCase().includes(term))
+    .sort(tab === 'pending' ? byOldest : (a, b) => b.updated_at.localeCompare(a.updated_at));
+  const paged = usePaged(list, `${tab}|${type}|${eventId}|${term}`, 25);
+  const selected = all.find((r) => String(r.request_id) === requestParam) || null;
+  const single = useApi(({ signal }) => api.get(`/requests/${requestParam}`, { signal }), [requestParam], { enabled: !!requestParam && !!data && !selected });
+  const shown = selected || (single.data && String(single.data.request_id) === requestParam ? single.data : null);
 
   const reviewer = useRequestReview({
     endpoint: 'club-review',
-    confirmText: (r, action) => (action === 'VERIFY'
-      ? `Verify request #${r.request_id} (${r.student_name}, ${r.event_name}) and forward it to the Dean for the final decision?`
-      : `Reject request #${r.request_id} (${r.student_name}, ${r.event_name})?\n\nA club rejection is final; the student sees your comment and may submit a new request.`),
-    successText: (r, action, out) => (action === 'VERIFY' ? `Request #${r.request_id} verified — now ${statusLabel(out.status)}.` : `Request #${r.request_id} rejected.`),
-    onDone: (r, action, out) => { if (out && evidence?.request_id === r.request_id) setEvidence(null); reload(); },
+    describe: (r, action) => (action === 'VERIFY'
+      ? { title: 'Verify and forward to the Dean?', body: `Request #${r.request_id} from ${r.student_name} for ${requestEventText(r)} moves to the Dean, who makes the final decision.\nVerifying does not award points.`, confirmLabel: 'Verify and forward' }
+      : { title: `Reject request #${r.request_id}?`, body: `${r.student_name} will see your comment. A club rejection is final; the student may submit a new request.`, confirmLabel: 'Reject request', tone: 'danger' }),
+    successText: (r, action, out) => (action === 'VERIFY' ? `Request #${r.request_id} verified and forwarded to the Dean.` : `Request #${r.request_id} rejected.`),
+    onDone: (r, action, out) => { if (out) setRequestParam(null); reload(); },
   });
 
-  const tabBtn = (key, label) => (
-    <button type="button" onClick={() => { setTab(key); setEvidence(null); }}
-      className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${tab === key ? 'bg-brand text-white' : 'border border-brand text-brand hover:bg-soft/30'}`}>{label}</button>
+  const filters = (
+    <FilterBar className="mb-4">
+      <SearchInput value={q} onChange={setQ} placeholder="Search student or event…" label="Search requests" />
+      <select className={`${INPUT} w-full sm:w-48`} value={type} onChange={(e) => setType(e.target.value)} aria-label="Request type">
+        <option value="">All request types</option>
+        {REQUEST_TYPES.map((t) => <option key={t} value={t}>{statusLabel(t)}</option>)}
+      </select>
+      <select className={`${INPUT} w-full sm:w-56`} value={eventId} onChange={(e) => setEventId(e.target.value)} aria-label="Event">
+        <option value="">All events</option>
+        {(events.data || []).map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name}</option>)}
+      </select>
+      {loading && data && <span className="text-xs text-mute" role="status">Refreshing…</span>}
+    </FilterBar>
   );
-  const files = (r) => (
-    <button type="button" className={GHOST} onClick={() => setEvidence(evidence?.request_id === r.request_id ? null : r)}>
-      {r.document_count} · {evidence?.request_id === r.request_id ? 'Hide' : 'View'}
-    </button>
-  );
+  const open = (r) => <button type="button" className={GHOST_SM} onClick={() => setRequestParam(r.request_id)}>{tab === 'pending' ? 'Review' : 'Details'}<span className="sr-only"> request {r.request_id}</span></button>;
 
   return (
-    <Page title="Verification Queue" sub="Verify claims for your events, then forward them to the Dean. Rejections need a comment. Only the Dean can approve or award points.">
-      <div className="flex flex-wrap gap-2 mb-3">
-        {tabBtn('pending', 'Pending club review')}
-        {tabBtn('reviewed', 'Reviewed / history')}
-        <select className={`${INPUT} max-w-[12rem]`} value={type} onChange={(e) => setType(e.target.value)} aria-label="Request type">
-          <option value="">All request types</option>
-          {REQUEST_TYPES.map((t) => <option key={t} value={t}>{statusLabel(t)}</option>)}
-        </select>
-        <select className={`${INPUT} max-w-[14rem]`} value={eventId} onChange={(e) => setEventId(e.target.value)} aria-label="Event">
-          <option value="">All events</option>
-          {(events.data || []).map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name}</option>)}
-        </select>
-        {loading && data && <span className="text-xs text-mute self-center" role="status">Refreshing…</span>}
-      </div>
-      <Card>
-        {error && <ErrorState error={error} onRetry={reload} />}
-        {loading && !data ? <Loading label="Loading requests…" /> : tab === 'pending' ? (
-          <Table cols={['ID', 'Student', 'Event', 'Type', 'Claimed', 'Reason', 'Corrects', 'Files', 'Submitted', 'Review']}
-            empty={type || eventId ? 'No pending requests match these filters.' : 'Queue is clear.'}
-            rows={list.map((r) => row(r.request_id, [
-              `#${r.request_id}`, <StudentCell request={r} />, r.event_name,
-              <span className="whitespace-nowrap">{statusLabel(r.request_type)}</span>,
-              formatPoints(r.claimed_points),
-              <div className="text-xs min-w-[12rem] max-w-xs break-words">{r.reason}</div>,
-              r.correction_of_ledger_id != null ? `Award #${r.correction_of_ledger_id}` : '—',
-              files(r),
-              <span className="text-xs whitespace-nowrap">{formatDateTime(r.created_at)}</span>,
-              <ReviewCell request={r} reviewer={reviewer} actions={[{ action: 'VERIFY', label: 'Verify & forward', primary: true }, { action: 'REJECT', label: 'Reject' }]} />,
-            ], evidence?.request_id === r.request_id ? 'bg-soft/20' : ''))} />
-        ) : (
-          <Table cols={['ID', 'Student', 'Event', 'Type', 'Claimed', 'Status', 'Club review', 'Dean decision', 'Files', 'Updated']}
-            empty="No reviewed requests yet."
-            rows={list.map((r) => row(r.request_id, [
-              `#${r.request_id}`, <StudentCell request={r} />, r.event_name,
-              <span className="whitespace-nowrap">{statusLabel(r.request_type)}</span>,
-              formatPoints(r.claimed_points),
-              <Badge s={r.status} />,
-              <ReviewNote at={r.club_reviewed_at} comment={r.club_review_comment} none="Not club-reviewed" />,
-              <ReviewNote at={r.dean_decided_at} comment={r.dean_decision_comment} />,
-              files(r),
-              <span className="text-xs whitespace-nowrap">{formatDateTime(r.updated_at)}</span>,
-            ], evidence?.request_id === r.request_id ? 'bg-soft/20' : ''))} />
-        )}
-      </Card>
-      {evidence && (
-        <Card title={`Evidence · request #${evidence.request_id} · ${evidence.student_name} · ${evidence.event_name}`}>
-          <p className="text-sm mb-2"><span className="text-mute">Reason:</span> {evidence.reason}</p>
-          <DocumentList key={evidence.request_id} query={{ request_id: evidence.request_id }} empty="No documents are attached to this request." />
+    <Page title="Verification queue" sub="Check each claim and its evidence, then verify it for the Dean or reject it with a comment. Only the Dean awards points.">
+      <Tabs id="queue" label="Verification queue" value={tab} onChange={setTab} tabs={[
+        { key: 'pending', label: 'Pending review', count: data ? pendingAll.length : null },
+        { key: 'history', label: 'History' },
+      ]} />
+      <TabPanel id="queue" tab={tab}>
+        <Card>
+          {filters}
+          {error && <ErrorState error={error} onRetry={reload} />}
+          {loading && !data ? <Loading label="Loading requests…" /> : (
+            <>
+              {tab === 'pending' ? (
+                <Table cols={['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, { label: 'Claimed', className: 'hidden sm:table-cell' }, { label: 'Files', className: 'hidden lg:table-cell' }, { label: 'Submitted', className: 'hidden lg:table-cell' }, { label: '', key: 'a' }]}
+                  empty={type || eventId || term ? 'No pending requests match these filters.' : 'Your queue is clear.'}
+                  rows={paged.shown.map((r) => row(r.request_id, [
+                    <RequestCell request={r} />, <StudentCell request={r} />, <RequestEvent request={r} />,
+                    <span className="tabular-nums">{formatPoints(r.claimed_points)}</span>, r.document_count,
+                    <span className="whitespace-nowrap text-xs">{formatDateTime(r.created_at)}</span>,
+                    <div className="flex justify-end">{open(r)}</div>,
+                  ], shown?.request_id === r.request_id ? SELECTED : ''))} />
+              ) : (
+                <Table cols={['Request', 'Student', { label: 'Event', className: 'hidden md:table-cell' }, 'Progress', { label: 'Updated', className: 'hidden lg:table-cell' }, { label: '', key: 'a' }]}
+                  empty="No reviewed requests yet."
+                  rows={paged.shown.map((r) => row(r.request_id, [
+                    <RequestCell request={r} />, <StudentCell request={r} />, <RequestEvent request={r} />, <RequestStage request={r} />,
+                    <span className="whitespace-nowrap text-xs">{formatDateTime(r.updated_at)}</span>,
+                    <div className="flex justify-end">{open(r)}</div>,
+                  ], shown?.request_id === r.request_id ? SELECTED : ''))} />
+              )}
+              <Pager paged={paged} noun="requests" />
+            </>
+          )}
         </Card>
-      )}
+      </TabPanel>
+
+      <Drawer open={!!requestParam} onClose={() => setRequestParam(null)} size="xl"
+        title={shown ? `Request #${shown.request_id} · ${shown.student_name}` : `Request #${requestParam}`}
+        sub={shown ? `${statusLabel(shown.request_type)} · ${requestEventText(shown)}` : null}
+        footer={shown?.status === 'PENDING_CLUB' ? (
+          <ReviewPanel request={shown} reviewer={reviewer}
+            consequence="Verifying forwards the request to the Dean; rejecting ends it."
+            actions={[{ action: 'REJECT', label: 'Reject' }, { action: 'VERIFY', label: 'Verify and forward', primary: true }]} />
+        ) : null}>
+        {!shown ? (single.error ? <ErrorState error={single.error} title="Could not load this request" /> : <Loading label="Loading request…" />) : (
+          <>
+            <RequestFacts request={shown} />
+            <DrawerSection title="Evidence">
+              <DocumentList key={shown.request_id} query={{ request_id: shown.request_id }} empty="No documents are attached to this request." />
+            </DrawerSection>
+            <DrawerSection title="Progress"><RequestTimeline request={shown} /></DrawerSection>
+          </>
+        )}
+      </Drawer>
     </Page>
   );
 }
+
