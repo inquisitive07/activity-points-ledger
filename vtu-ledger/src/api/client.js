@@ -99,7 +99,10 @@ export async function request(path, { method = 'GET', body, query, signal, auth 
     res = await fetch(buildUrl(path, query), { method, headers, body: payload, signal });
   } catch (err) {
     if (isAbortError(err)) throw err;
-    throw new ApiError(0, `Cannot reach the server at ${API_BASE_URL}. Check that the API is running.`);
+    // fetch() rejects without a status when the API is down, and also when the browser blocks a response that lacks
+    // CORS headers (an origin missing from CORS_ORIGINS). Server errors carry CORS headers (app/errors.py), so they
+    // arrive as real HTTP statuses below, not here.
+    throw new ApiError(0, `Cannot reach the server at ${API_BASE_URL}. Check that the API is running and that it allows this page's address (${window.location.origin}) in CORS_ORIGINS.`);
   }
 
   if (!res.ok) {
