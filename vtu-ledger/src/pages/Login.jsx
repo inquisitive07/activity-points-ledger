@@ -1,46 +1,89 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useApp } from '../context/AppContext.jsx';
-import { USERS, DEMO, DEMO_PASSWORD } from '../data/mock.js';
+import { useAuth } from '../context/AuthContext.jsx';
+import { DEMO_ACCOUNTS, DEMO_PASSWORD, DEMO_ROLE_EXAMPLES } from '../dev/demoAccounts.js';
 import { HOME } from '../nav.js';
-import { BTN, INPUT, Field } from '../components/ui.jsx';
+import { GraduationCap } from 'lucide-react';
+import { APP_NAME } from '../brand.js';
+import { BTN, INPUT, Field, Notice } from '../components/ui.jsx';
+
+// Quick-select is a development convenience only; `import.meta.env.DEV` is false in `npm run build`.
+const SHOW_DEMO = import.meta.env.DEV;
+// The backend decides what a USN may sign in to (student accounts only); this only checks the shape before sending.
+const USN_SHAPE = /^[A-Za-z0-9]{8,20}$/;
 
 export default function Login() {
-  const { login } = useApp();
+  const { login, notice, clearNotice } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const submit = (e) => {
+  const submit = async (e) => {
     e.preventDefault();
-    if (!/^\S+@\S+\.\S+$/.test(email)) return setError('Enter a valid email address.');
-    if (password.length < 6) return setError('Password must be at least 6 characters.');
-    const u = USERS[email.toLowerCase()];
-    if (!u || password !== DEMO_PASSWORD) return setError('Invalid email or password.');
-    login(u); navigate(HOME[u.role]);
+    clearNotice();
+    const id = email.trim();
+    if (!/^\S+@\S+\.\S+$/.test(id) && !USN_SHAPE.test(id.replace(/\s+/g, ''))) return setError('Enter your college email, or your USN if you are a student.');
+    if (!password) return setError('Enter your password.');
+    setBusy(true); setError('');
+    try {
+      const user = await login(id, password);
+      if (!HOME[user.role]) { setError('This account role is not supported by this application.'); return; }
+      navigate(HOME[user.role], { replace: true });
+    } catch (err) {
+      setError(err.message);           // 401 invalid credentials, 403 disabled account, 429 rate limit, network
+    } finally {
+      setBusy(false);
+    }
   };
 
+  const pick = (id) => { setEmail(id); setPassword(DEMO_PASSWORD); setError(''); };
+
   return (
-    <div className="min-h-screen flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl grid md:grid-cols-2 gap-4">
-        <form onSubmit={submit} className="bg-white rounded-xl border border-soft/40 p-6">
-          <div className="text-2xl font-bold text-maroon">VTU Activity Points Ledger</div>
-          <p className="text-mute text-sm mb-4">Sign in to your dashboard</p>
-          <Field label="Email" className="mb-3"><input className={INPUT} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@vtu.edu.in" /></Field>
-          <Field label="Password" className="mb-3"><input className={INPUT} type="password" value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
-          {error && <p className="text-brandl text-sm mb-3" role="alert">{error}</p>}
-          <button className={`${BTN} w-full`} type="submit">Sign in</button>
-        </form>
-        <div className="bg-maroon text-white rounded-xl p-6">
-          <div className="font-semibold mb-1">Demo credentials quick-select</div>
-          <p className="text-soft text-xs mb-3">Click a profile to auto-fill (password: {DEMO_PASSWORD})</p>
-          {DEMO.map(([name, mail]) => (
-            <button key={mail} type="button" onClick={() => { setEmail(mail); setPassword(DEMO_PASSWORD); setError(''); }} className="w-full text-left bg-white/10 hover:bg-brand rounded-lg px-3 py-2 mb-2">
-              <div className="font-medium text-sm">{name}</div><div className="text-xs text-soft">{mail}</div>
-            </button>
-          ))}
+    <div className="flex min-h-screen items-center justify-center bg-warm px-4 py-10">
+      <div className={`grid w-full gap-6 ${SHOW_DEMO ? 'max-w-4xl md:grid-cols-2' : 'max-w-sm'}`}>
+        <div>
+          <div className="mb-6 flex items-center gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary text-white" aria-hidden="true"><GraduationCap size={22} /></span>
+            <div className="text-sm font-semibold leading-tight text-ink">{APP_NAME}</div>
+          </div>
+          <form onSubmit={submit} className="rounded-xl border border-line bg-white p-6 shadow-sm" noValidate>
+            <h1 className="text-xl font-semibold tracking-tight text-ink">Sign in</h1>
+            <p className="mb-5 mt-1 text-sm text-mute">Staff use their college email. Students can use their USN.</p>
+            {notice && <Notice tone="warn" className="mb-4" role="status">{notice}</Notice>}
+            <Field label="Email or USN" className="mb-4"><input className={INPUT} type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => { setEmail(e.target.value); setError(''); }} placeholder="you@vtu.edu.in or your USN" aria-invalid={!!error} /></Field>
+            <Field label="Password" className="mb-4"><input className={INPUT} type="password" autoComplete="current-password" value={password} onChange={(e) => { setPassword(e.target.value); setError(''); }} aria-invalid={!!error} /></Field>
+            {error && <p className="mb-4 text-sm text-err" role="alert">{error}</p>}
+            <button className={`${BTN} w-full`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+          </form>
         </div>
+        {SHOW_DEMO && (
+          <aside className="self-end rounded-xl border border-dashed border-primary/30 bg-white p-5" aria-label="Development accounts">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-ink">Development accounts</div>
+              <span className="rounded-full bg-primary-tint px-2 py-0.5 text-[11px] font-medium text-primary-dark">Dev build only</span>
+            </div>
+            <p className="mb-3 mt-1 text-xs text-mute">Fills the form; sign-in still checks the API. Shared password: <span className="font-mono">{DEMO_PASSWORD}</span>.</p>
+            <div className="space-y-1">
+              {DEMO_ROLE_EXAMPLES.map(([role, who, id]) => (
+                <button key={id} type="button" onClick={() => pick(id)} className="w-full rounded-lg px-3 py-2 text-left hover:bg-primary-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                  <div className="text-sm font-medium text-ink">{role} · {who}</div><div className="font-mono text-xs text-mute">{id}</div>
+                </button>
+              ))}
+            </div>
+            <details className="mt-3">
+              <summary className="cursor-pointer text-xs text-mute">Other seeded scenarios</summary>
+              <div className="mt-1 space-y-0.5">
+                {DEMO_ACCOUNTS.map(([name, id]) => (
+                  <button key={id} type="button" onClick={() => pick(id)} className="w-full rounded-lg px-3 py-1.5 text-left hover:bg-primary-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                    <div className="text-xs text-ink">{name}</div><div className="font-mono text-xs text-mute">{id}</div>
+                  </button>
+                ))}
+              </div>
+            </details>
+          </aside>
+        )}
       </div>
     </div>
   );

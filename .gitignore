@@ -6,3 +6,18 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+
+# --- Real student data: never commit -------------------------------------------------------------------------
+# Rosters and import files (the generator's output, its conflict report, completed import CSVs)
+student_roster_*.csv
+*_conflicts.csv
+/*.csv
+# Signed lists, workbooks and other real documents kept at the repository root (e.g. "(9) Rush Hours 6.0 ...pdf").
+# The project specification PDF is tracked and stays tracked.
+/*.pdf
+!/activity_points_DBMS.pdf
+/*.xlsx
+/*.xls
+# Roster-evaluation output (scripts/roster_eval.py refuses folders inside the repository; this is a second guard)
+*.matches.json
+/private-data/
