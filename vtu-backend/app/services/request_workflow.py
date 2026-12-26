@@ -17,8 +17,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audit import audit, snapshot
-from app.models import (Event, EventStatus, LedgerSourceType, LedgerStatus, PointLedger, PointRequest, RequestStatus,
-                        RequestType, Role, Student, StudentStatus, UserAccount)
+from app.models import (AccountStatus, Event, EventStatus, LedgerSourceType, LedgerStatus, PointLedger, PointRequest,
+                        RequestStatus, RequestType, Role, Student, StudentStatus, UserAccount)
 from app.permissions import event_scope, not_found, request_scope
 
 S = RequestStatus
@@ -116,12 +116,20 @@ def submit(db: Session, user: UserAccount, data, request: Request | None = None)
     req = PointRequest(usn=usn, event_id=event.event_id, request_type=rtype, claimed_points=data.claimed_points,
                        reason=data.reason, submitted_by=user.email,
                        correction_of_ledger_id=data.correction_of_ledger_id,
-                       status=S.PENDING_CLUB if event.club_id is not None else S.PENDING_DEAN)
+                       status=S.PENDING_CLUB if _has_active_lead(db, event.club_id) else S.PENDING_DEAN)
     db.add(req)
     db.flush()
     audit(db, user.email, "REQUEST_SUBMITTED", "point_request", req.request_id,
           new_values=snapshot(req, *SUBMIT_FIELDS), request=request)
     return req
+
+
+def _has_active_lead(db: Session, club_id: int | None) -> bool:
+    """Whether someone can do the club review. A claim for a club without an active lead would wait forever, so it goes
+    straight to the Dean (CLAUDE.md 18.5)."""
+    return club_id is not None and db.scalar(select(UserAccount.email).where(
+        UserAccount.club_id == club_id, UserAccount.role == Role.CLUB_LEAD,
+        UserAccount.account_status == AccountStatus.ACTIVE).limit(1)) is not None
 
 
 def _submit_unregistered(db: Session, user: UserAccount, usn: str, data, request: Request | None) -> PointRequest:

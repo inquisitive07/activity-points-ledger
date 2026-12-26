@@ -7,11 +7,12 @@ from sqlalchemy.orm import Session
 from app import ratelimit
 from app.audit import audit
 from app.db import get_db
-from app.deps import LOGOUT, Auth, get_auth, get_current_user
+from app.deps import LOGOUT, Auth, get_auth
 from app.models import AccountStatus, Club, Department, Role, Student, UserAccount
-from app.schemas import LoginIn, TokenOut, UserOut
+from app.schemas import ChangePasswordIn, LoginIn, TokenOut, UserOut
+from app.services import accounts
 from app.student_ids import find_student
-from app.security import create_token, hash_password, verify_password
+from app.security import create_token, hash_password, password_problem, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -19,9 +20,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 _DUMMY_HASH = hash_password("timing-equaliser")
 
 
-def to_out(user: UserAccount, db: Session) -> UserOut:
+def to_out(user: UserAccount, db: Session, must_change: bool = False) -> UserOut:
     out = UserOut(email=user.email, role=user.role, display_name=user.role.title(), student_usn=user.student_usn,
-                  department_code=user.department_code, club_id=user.club_id, last_login_at=user.last_login_at)
+                  department_code=user.department_code, club_id=user.club_id, last_login_at=user.last_login_at,
+                  must_change_password=must_change)
     if user.role == Role.STUDENT:
         student = db.get(Student, user.student_usn)
         out.display_name, out.department_code = student.name, student.department_code
@@ -72,17 +74,44 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     ratelimit.reset(key)
     old_login = user.last_login_at
     user.last_login_at = datetime.now(timezone.utc)
-    token, lifetime = create_token(user.email, user.role)
+    must_change = accounts.has_first_password(db, user.email)
+    token, lifetime = create_token(user.email, user.role, user.password_hash, must_change=must_change)
     audit(db, user.email, "LOGIN", "user_account",
           old_values={"last_login_at": old_login.isoformat() if old_login else None},
           new_values={"last_login_at": user.last_login_at.isoformat()}, request=request)
     db.commit()
+    return TokenOut(access_token=token, expires_in=lifetime, user=to_out(user, db, must_change))
+
+
+@router.post("/change-password", response_model=TokenOut)
+def change_password(body: ChangePasswordIn, request: Request, response: Response, auth: Auth = Depends(get_auth),
+                    db: Session = Depends(get_db)):
+    """Choose a new password. Every other session of this account ends; this one continues with the returned token."""
+    user = db.scalar(select(UserAccount).where(UserAccount.email == auth.user.email).with_for_update())
+    key = f"change|{user.email}|{request.client.host if request.client else '-'}"
+    ratelimit.check(key)
+    if not verify_password(body.current_password, user.password_hash):
+        ratelimit.record_failure(key)
+        raise HTTPException(422, "The current password is not correct")
+    student = db.get(Student, user.student_usn) if user.student_usn else None
+    problem = password_problem(body.new_password, user.email.split("@")[0], user.student_usn,
+                               student and student.admission_number)
+    if not problem and verify_password(body.new_password, user.password_hash):
+        problem = "Choose a password different from the current one"
+    if problem:
+        raise HTTPException(422, problem)
+    ratelimit.reset(key)
+    user.password_hash = hash_password(body.new_password)
+    audit(db, user.email, accounts.PASSWORD_CHANGED, "user_account", new_values={"email": user.email}, request=request)
+    token, lifetime = create_token(user.email, user.role, user.password_hash)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
     return TokenOut(access_token=token, expires_in=lifetime, user=to_out(user, db))
 
 
 @router.get("/me", response_model=UserOut)
-def me(user: UserAccount = Depends(get_current_user), db: Session = Depends(get_db)):
-    return to_out(user, db)
+def me(auth: Auth = Depends(get_auth), db: Session = Depends(get_db)):
+    return to_out(auth.user, db, bool(auth.claims.get("must_change")))
 
 
 @router.post("/logout", status_code=204)

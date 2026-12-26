@@ -16,12 +16,12 @@ scripts/demo_student_accounts.py, against a named database, and only for one adm
 """
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audit import audit
 from app.models import AccountStatus, Role, Student, UserAccount
 from app.security import hash_password
+from app.services.accounts import students_without_login
 
 
 @dataclass
@@ -33,22 +33,8 @@ class DemoAccountPlan:
 
 
 def plan(db: Session, admission_year: int) -> DemoAccountPlan:
-    students = db.scalars(select(Student).where(Student.admission_year == admission_year)
-                          .order_by(Student.usn)).all()
-    with_account = set(db.scalars(select(UserAccount.student_usn).where(UserAccount.role == Role.STUDENT,
-                                                                        UserAccount.student_usn.is_not(None))))
-    used_emails = set(db.scalars(select(func.lower(UserAccount.email))))
-    to_create, in_use, seen = [], 0, set()
-    for s in students:
-        if s.usn in with_account:
-            continue
-        email = s.email.lower()
-        if email in used_emails or email in seen:
-            in_use += 1
-            continue
-        seen.add(email)
-        to_create.append(s)
-    return DemoAccountPlan(len(students), sum(s.usn in with_account for s in students), in_use, to_create)
+    p = students_without_login(db, admission_year, active_only=False)
+    return DemoAccountPlan(p.selected, p.already_have_login, p.email_in_use, p.to_create)
 
 
 def create(db: Session, admission_year: int, shared_password: str) -> dict:

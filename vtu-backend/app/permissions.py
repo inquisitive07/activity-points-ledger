@@ -82,10 +82,11 @@ def event_scope(user: UserAccount) -> ColumnElement[bool]:
 
 
 def can_manage_event(user: UserAccount, event: Event) -> bool:
-    """Club leads manage their own club's events; the Dean manages non-club events (club_id NULL)."""
+    """Club leads manage their own club's events, whoever created them. The Dean manages non-club events (club_id NULL)
+    and the events they created for a club, never one that a club lead created (CLAUDE.md 18.5)."""
     if user.role == Role.CLUB_LEAD:
         return event.club_id is not None and event.club_id == user.club_id
-    return user.role == Role.DEAN and event.club_id is None
+    return user.role == Role.DEAN and (event.club_id is None or event.created_by == user.email)
 
 
 # --- requests and awards ----------------------------------------------------------------------------------------

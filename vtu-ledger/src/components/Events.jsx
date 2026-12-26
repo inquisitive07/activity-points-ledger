@@ -1,7 +1,7 @@
 /**
  * Event management shared by the Club Lead and Dean screens: create/edit form (in a side panel) with per-field backend
  * errors, one-step status transitions with confirmation, the events table, and event documents.
- * The backend decides who may manage an event (club lead: own club; Dean: non-club events only).
+ * The backend decides who may manage an event (club lead: own club; Dean: non-club events and events they created).
  */
 import { useState } from 'react';
 import { CalendarPlus, FolderOpen, Pencil } from 'lucide-react';
@@ -51,14 +51,15 @@ function fieldErrorsFrom(err) {
 }
 
 /**
- * Create (event = null) or edit an event. Creation never sends club_id/created_by/event_status: the backend sets
- * the owner from the account (club lead -> own club, Dean -> non-club) and starts every event as DRAFT.
+ * Create (event = null) or edit an event. The backend sets created_by, starts every event as DRAFT and gives a club
+ * lead's event to their own club. `clubs` (Dean only) offers the organising club, which is fixed once created.
  * Editing sends only the changed fields.
  */
-export function EventForm({ event, onSaved, onCancel, createLabel = 'Create draft event' }) {
+export function EventForm({ event, clubs, onSaved, onCancel, createLabel = 'Create draft event' }) {
   const toast = useToast();
   const original = toForm(event);
   const [form, setForm] = useState(original);
+  const [club, setClub] = useState('');
   const [errors, setErrors] = useState({});
   const [general, setGeneral] = useState('');
   const [busy, setBusy] = useState(false);
@@ -79,6 +80,7 @@ export function EventForm({ event, onSaved, onCancel, createLabel = 'Create draf
       if (!Object.keys(body).length) { setGeneral('Nothing has changed.'); setErrors({}); return; }
     } else {
       body = Object.fromEntries(EVENT_FIELDS.map((f) => [f, apiValue(f, form[f])]));
+      if (club) body.club_id = Number(club);
     }
     setBusy(true); setErrors({}); setGeneral('');
     try {
@@ -103,6 +105,14 @@ export function EventForm({ event, onSaved, onCancel, createLabel = 'Create draf
   return (
     <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2" noValidate>
       {F({ name: 'event_name', label: 'Event name *', className: 'sm:col-span-2', children: input('event_name', { maxLength: 200 }) })}
+      {clubs && !event && (
+        <div className="sm:col-span-2">
+          <span className="block text-xs font-medium text-ink/80">Organiser</span>
+          <SearchSelect className="mt-1.5" label="Organiser of the new event" value={club} onChange={setClub} disabled={busy}
+            options={[{ value: '', label: 'Non-club event' }, ...clubs.map((c) => ({ value: c.club_id, label: c.club_name }))]} />
+          <span className="mt-1 block text-xs text-mute">{club ? "The club's lead can manage this event too. Claims go to the lead first, or to you if the club has no active lead." : 'Claims for a non-club event come straight to you.'} The organiser cannot be changed later.</span>
+        </div>
+      )}
       {F({ name: 'event_date', label: 'Date *', children: input('event_date', { type: 'date' }) })}
       {F({ name: 'academic_year', label: 'Academic year *', children: input('academic_year', { placeholder: 'e.g. 2026-27', maxLength: 20 }) })}
       {F({ name: 'start_time', label: 'Start time', children: input('start_time', { type: 'time' }) })}
@@ -223,7 +233,7 @@ export function EventDocumentUpload({ event, types, defaultType, note, onUploade
 }
 
 /**
- * The complete events screen for a Club Lead (own club) or the Dean (all events; manages non-club events):
+ * The complete events screen for a Club Lead (own club) or the Dean (all events; manages non-club events and those they created):
  * filters, paged table, create/edit form and event documents in side panels. ?new=1 opens the create form.
  */
 export function EventsWorkspace({ title, sub, createLabel, createTitle, showClub = false, canManage, readOnlyNote, docTypes, docDefaultType, docNote, emptyText }) {
@@ -285,7 +295,7 @@ export function EventsWorkspace({ title, sub, createLabel, createTitle, showClub
 
       <Drawer open={formOpen} onClose={closeForm} title={editing ? `Edit event` : createTitle} sub={editing ? editing.event_name : 'New events start as drafts; publish them when students should see them.'}>
         {formOpen && (
-          <EventForm key={editing ? `edit-${editing.event_id}` : 'create'} event={editing} createLabel={createLabel}
+          <EventForm key={editing ? `edit-${editing.event_id}` : 'create'} event={editing} createLabel={createLabel} clubs={showClub ? clubs.data || [] : null}
             onSaved={() => { closeForm(); reload(); }} onCancel={closeForm} />
         )}
       </Drawer>

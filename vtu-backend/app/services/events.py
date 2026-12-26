@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit import audit, snapshot
-from app.models import Event, EventStatus, Role, UserAccount
+from app.models import Club, Event, EventStatus, Role, UserAccount
 from app.permissions import can_manage_event, event_scope, not_found
 from app.schemas import EventIn, EventPatch, check_times
 
@@ -29,16 +29,23 @@ def get_managed(db: Session, user: UserAccount, event_id: int) -> Event:
     """The event, locked for update, if the caller may change it (404 if invisible, 403 if visible but not theirs)."""
     event = get_visible(db, user, event_id, lock=True)
     if not can_manage_event(user, event):
-        raise HTTPException(403, "Only the organising club's lead (or the Dean, for non-club events) can change "
-                                 "this event")
+        raise HTTPException(403, "Only the organising club's lead can change this event (or the Dean, for non-club "
+                                 "events and events the Dean created)")
     return event
 
 
 def create(db: Session, user: UserAccount, data: EventIn, request: Request | None = None) -> Event:
     if user.role not in (Role.CLUB_LEAD, Role.DEAN):
         raise HTTPException(403, "Only club leads and the Dean can create events")
-    # The owner comes from the account: a club lead's own club, or NULL (non-club event) for the Dean.
-    event = Event(**data.model_dump(), club_id=user.club_id if user.role == Role.CLUB_LEAD else None,
+    # A club lead's events always belong to their own club. The Dean may name a club, or none (non-club event).
+    club_id = data.club_id
+    if user.role == Role.CLUB_LEAD:
+        if club_id is not None and club_id != user.club_id:
+            raise HTTPException(403, "You can only create events for your own club")
+        club_id = user.club_id
+    elif club_id is not None and db.get(Club, club_id) is None:
+        raise not_found("Club")
+    event = Event(**data.model_dump(exclude={"club_id"}), club_id=club_id,
                   event_status=EventStatus.DRAFT, created_by=user.email)
     db.add(event)
     db.flush()

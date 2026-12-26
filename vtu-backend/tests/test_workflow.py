@@ -122,8 +122,43 @@ def test_club_lead_creates_a_draft_for_their_own_club(client, db, as_):
 
 
 def test_owner_fields_cannot_be_supplied_by_the_client(client, as_):
-    for extra in ({"club_id": 2}, {"created_by": DEAN}, {"event_status": "PUBLISHED"}):
+    for extra in ({"created_by": DEAN}, {"event_status": "PUBLISHED"}):
         assert client.post("/events", headers=as_(ROBOTICS), json={**NEW_EVENT, **extra}).status_code == 422
+
+
+def test_a_club_lead_cannot_create_for_another_club(client, db, as_):
+    own, other = (db.get(UserAccount, email).club_id for email in (ROBOTICS, CODING))
+    assert client.post("/events", headers=as_(ROBOTICS), json={**NEW_EVENT, "club_id": other}).status_code == 403
+    assert client.post("/events", headers=as_(ROBOTICS), json={**NEW_EVENT, "club_id": own}).json()["club_id"] == own
+
+
+def test_dean_creates_and_manages_a_club_event_which_the_lead_manages_too(client, db, as_):
+    club = db.get(UserAccount, ROBOTICS).club_id
+    assert client.post("/events", headers=as_(DEAN), json={**NEW_EVENT, "club_id": 999999}).status_code == 404
+    e = client.post("/events", headers=as_(DEAN), json={**NEW_EVENT, "club_id": club}).json()
+    assert (e["club_name"], e["created_by"], e["event_status"]) == ("Robotics Club", DEAN, "DRAFT")
+    url = f"/events/{e['event_id']}"
+    assert client.patch(url, headers=as_(DEAN), json={"venue": "Hall A"}).status_code == 200
+    assert client.patch(url, headers=as_(ROBOTICS), json={"venue": "Hall B"}).status_code == 200
+    assert client.patch(url, headers=as_(CODING), json={"venue": "Hall C"}).status_code == 404
+    assert client.patch(url, headers=as_(DEAN), json={"club_id": None}).status_code == 422          # fixed once created
+    assert client.post(f"{url}/status", headers=as_(DEAN), json={"event_status": "PUBLISHED"}).status_code == 200
+    theirs = client.post("/events", headers=as_(ROBOTICS), json=NEW_EVENT).json()["event_id"]
+    assert client.patch(f"/events/{theirs}", headers=as_(DEAN), json={"venue": "x"}).status_code == 403
+    assert client.post(f"/events/{theirs}/status", headers=as_(DEAN),
+                       json={"event_status": "PUBLISHED"}).status_code == 403
+
+
+@pytest.mark.parametrize("lead_status,first", [("ACTIVE", "PENDING_CLUB"), ("DISABLED", "PENDING_DEAN")])
+def test_claims_go_to_the_dean_when_the_club_has_no_active_lead(client, db, as_, lead_status, first):
+    lead = db.get(UserAccount, ROBOTICS)
+    e = client.post("/events", headers=as_(DEAN), json={**NEW_EVENT, "club_id": lead.club_id}).json()
+    client.post(f"/events/{e['event_id']}/status", headers=as_(DEAN), json={"event_status": "PUBLISHED"})
+    lead.account_status = lead_status
+    db.flush()
+    r = client.post("/requests", headers=as_(AARAV), json={
+        "event_id": e["event_id"], "request_type": "NEW_ACTIVITY", "claimed_points": "5", "reason": "I took part"})
+    assert r.status_code == 201 and r.json()["status"] == first
 
 
 def test_dean_creates_non_club_events(client, as_):

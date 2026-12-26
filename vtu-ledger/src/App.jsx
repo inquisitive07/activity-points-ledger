@@ -4,6 +4,7 @@ import { useAuth } from './context/AuthContext.jsx';
 import Layout from './components/Layout.jsx';
 import { Loading } from './components/ui.jsx';
 import Login from './pages/Login.jsx';
+import ChangePassword from './pages/ChangePassword.jsx';
 import { HOME } from './nav.js';
 
 // Each role's pages are separate files, fetched when first opened: a student never downloads the Dean's pages.
@@ -24,6 +25,7 @@ const DeanHome = page(() => import('./pages/DeanHome.jsx'));
 const DeanClaims = page(() => import('./pages/DeanClaims.jsx'));
 const DeanStudents = page(() => import('./pages/DeanStudents.jsx'));
 const DeanEvents = page(() => import('./pages/DeanEvents.jsx'));
+const DeanAccounts = page(() => import('./pages/DeanAccounts.jsx'));
 const DeanClubs = page(() => import('./pages/DeanClubs.jsx'));
 const Hod = page(() => import('./pages/Hod.jsx'));
 
@@ -33,7 +35,8 @@ const homeOf = (user) => (user && HOME[user.role]) || null;
 function Guard({ role, children }) {
   const { user } = useAuth();          // App renders routes only once the session check is `ready`
   if (!homeOf(user)) return <Navigate to="/login" replace />;
-  if (user.role !== role) return <Navigate to={homeOf(user)} replace />;
+  if (user.must_change_password) return <ChangePassword first />;       // the API refuses everything else until then
+  if (role && user.role !== role) return <Navigate to={homeOf(user)} replace />;
   return <Layout><Suspense fallback={<div className="mx-auto max-w-7xl px-4 py-6 md:px-6 lg:px-8"><Loading label="Loading the page…" /></div>}>{children}</Suspense></Layout>;
 }
 
@@ -58,6 +61,8 @@ export default function App() {
       <Route path="/dean/events" element={<Guard role="DEAN"><DeanEvents /></Guard>} />
       <Route path="/dean/clubs" element={<Guard role="DEAN"><DeanClubs /></Guard>} />
       <Route path="/dean/audit" element={<Guard role="DEAN"><DeanAudit /></Guard>} />
+      <Route path="/dean/accounts" element={<Guard role="DEAN"><DeanAccounts /></Guard>} />
+      <Route path="/password" element={<Guard><ChangePassword /></Guard>} />
       <Route path="/hod" element={<Guard role="HOD"><Hod /></Guard>} />
       <Route path="*" element={<Navigate to={home || '/login'} replace />} />
     </Routes>

@@ -60,10 +60,18 @@ export function AuthProvider({ children }) {
     return revoked;
   }, []);
 
+  /** Choose a new password. The API ends every other session and returns a new token for this one. */
+  const changePassword = useCallback(async (current_password, new_password) => {
+    const res = await api.post('/auth/change-password', { current_password, new_password });
+    setToken(res.access_token);
+    setUser(res.user);
+    return res.user;
+  }, []);
+
   const clearNotice = useCallback(() => setNotice(''), []);
 
   return (
-    <Ctx.Provider value={{ user, ready, notice, clearNotice, login, logout }}>
+    <Ctx.Provider value={{ user, ready, notice, clearNotice, login, logout, changePassword }}>
       {children}
     </Ctx.Provider>
   );

@@ -21,6 +21,100 @@ class UserOut(BaseModel):
     club_id: int | None = None
     club_name: str | None = None
     last_login_at: datetime | None = None
+    must_change_password: bool = False        # signed in with a first password from the Dean
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+class AccountOut(BaseModel):
+    """A login account as the Dean sees it. Never includes password_hash."""
+    email: str
+    role: str
+    account_status: str
+    name: str | None = None                   # the student's name
+    student_usn: str | None = None
+    admission_number: str | None = None
+    department_code: str | None = None
+    club_id: int | None = None
+    club_name: str | None = None
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class AccountPageOut(BaseModel):
+    items: list[AccountOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AccountSummaryOut(BaseModel):
+    """Who still cannot sign in."""
+    students: int
+    students_with_login: int
+    departments_without_hod: list[str]
+    clubs_without_lead: list[int]
+
+
+class AccountIn(BaseModel):
+    """One new login. HOD: department_code; CLUB_LEAD: club_id; STUDENT: student_usn (email optional: the student's own)."""
+    role: Literal["HOD", "CLUB_LEAD", "STUDENT"]
+    email: str | None = Field(default=None, max_length=150)
+    department_code: str | None = Field(default=None, max_length=10)
+    club_id: int | None = None
+    student_usn: str | None = Field(default=None, max_length=20)
+
+    @field_validator("email")
+    @classmethod
+    def valid_email(cls, v):
+        v = (v or "").strip().lower()
+        if v and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v):
+            raise ValueError("Enter a valid email address")
+        return v or None
+
+    @model_validator(mode="after")
+    def matches_role(self):
+        needed = {"HOD": "department_code", "CLUB_LEAD": "club_id", "STUDENT": "student_usn"}
+        for role, field in needed.items():
+            if (role == self.role) != (getattr(self, field) is not None):
+                raise ValueError(f"{field} is required for {role} accounts and not allowed for others")
+        if self.role != "STUDENT" and not self.email:
+            raise ValueError("email is required")
+        return self
+
+
+class StudentAccountsIn(BaseModel):
+    """Logins for every ACTIVE student of one admission year (and department) who has none."""
+    admission_year: int = Field(ge=1900, le=2100)
+    department_code: str | None = Field(default=None, max_length=10)
+
+
+class StudentAccountsPlanOut(BaseModel):
+    selected: int
+    already_have_login: int
+    email_in_use: int
+    to_create: int
+
+
+class NewLoginOut(BaseModel):
+    """A first password, shown once: it is stored only as a hash."""
+    email: str
+    password: str
+    name: str | None = None
+    student_usn: str | None = None
+    admission_number: str | None = None
+
+
+class StudentAccountsOut(StudentAccountsPlanOut):
+    logins: list[NewLoginOut]
+
+
+class AccountStatusIn(BaseModel):
+    account_status: Literal["ACTIVE", "DISABLED"]
+    reason: str = Field(min_length=3, max_length=500)
 
 
 class TokenOut(BaseModel):
@@ -91,7 +185,7 @@ def _clean(v):
 
 
 class EventFields(BaseModel):
-    """Editable event fields. club_id, created_by and event_status are never taken from the client."""
+    """Editable event fields. created_by and event_status are never taken from the client."""
     model_config = ConfigDict(extra="forbid")
     event_name: str = Field(min_length=2, max_length=200)
     description: str | None = Field(default=None, max_length=5000)
@@ -130,6 +224,8 @@ def check_times(start: time | None, end: time | None):
 
 
 class EventIn(EventFields):
+    club_id: int | None = None                # Dean only: the organising club (None = non-club event); fixed once created
+
     @model_validator(mode="after")
     def times(self):
         check_times(self.start_time, self.end_time)

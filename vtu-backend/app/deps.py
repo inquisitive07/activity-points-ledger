@@ -1,4 +1,5 @@
 """Authentication dependencies. Every authenticated request reloads the account from user_account."""
+import hmac
 from dataclasses import dataclass
 
 import jwt
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import AccountStatus, AuditLog, UserAccount
-from app.security import decode_token
+from app.security import decode_token, fingerprint
 
 bearer = HTTPBearer(auto_error=False)
 LOGOUT = "LOGOUT"
@@ -45,10 +46,16 @@ def get_auth(creds: HTTPAuthorizationCredentials | None = Depends(bearer), db: S
     user = db.get(UserAccount, email)
     if user is None or user.account_status != AccountStatus.ACTIVE:
         raise unauthorized("Account disabled or not found")
+    if not hmac.compare_digest(str(claims["pwd"]), fingerprint(user.password_hash)):
+        raise unauthorized("The password was changed. Sign in again")
     if token_revoked(db, email, jti):
         raise unauthorized("Token has been logged out")
     return Auth(user, claims)
 
 
 def get_current_user(auth: Auth = Depends(get_auth)) -> UserAccount:
+    """Every route except /auth/me, /auth/logout and /auth/change-password: a session opened with a first password
+    (from the Dean) can do nothing until its holder has chosen their own."""
+    if auth.claims.get("must_change"):
+        raise HTTPException(403, "Choose your own password first")
     return auth.user

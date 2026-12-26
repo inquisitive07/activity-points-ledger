@@ -6,8 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-}" in -*) echo "usage: ./backup.sh [folder]" >&2; exit 1 ;; esac
-mkdir -p "${1:-../activity-points-ledger-backups}"
-DEST=$(cd "${1:-../activity-points-ledger-backups}" && pwd)/$(date +%Y-%m-%d-%H%M%S)
+PARENT=${1:-../activity-points-ledger-backups}
+[ -d "$PARENT" ] || { [ $# -eq 0 ] && mkdir -m 700 "$PARENT"; } || { echo "ERROR: no such folder: $PARENT" >&2; exit 1; }
+DEST=$(cd "$PARENT" && pwd)/$(date +%Y-%m-%d-%H%M%S)
 case "$DEST" in "$PWD"/*) echo "ERROR: choose a folder outside the project, so student data can never be committed" >&2; exit 1 ;; esac
 cd vtu-backend
 COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"

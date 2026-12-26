@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { ChevronDown, GraduationCap, LogOut, Menu } from 'lucide-react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { ChevronDown, GraduationCap, KeyRound, LogOut, Menu } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { APP_NAME } from '../brand.js';
@@ -74,7 +74,11 @@ function AccountMenu({ user, onSignOut, busy }) {
             </div>
           </div>
           <div className="my-1 border-t border-line" />
-          <button ref={first} type="button" role="menuitem" onClick={onSignOut} disabled={busy}
+          <Link ref={first} role="menuitem" to="/password" onClick={() => setOpen(false)}
+            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink hover:bg-canvas focus:bg-canvas focus:outline-none">
+            <KeyRound size={16} aria-hidden="true" /> Change password
+          </Link>
+          <button type="button" role="menuitem" onClick={onSignOut} disabled={busy}
             className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink hover:bg-canvas focus:bg-canvas focus:outline-none disabled:opacity-50">
             <LogOut size={16} aria-hidden="true" /> {busy ? 'Signing out…' : 'Sign out'}
           </button>

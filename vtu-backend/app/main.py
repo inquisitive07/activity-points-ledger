@@ -14,7 +14,7 @@ from app.config import settings
 from app.db import SessionLocal, get_db
 from app.errors import UnhandledErrors
 from app.ocr import get_extractor
-from app.routers import (audit_log, auth, claims, departments, documents, events, ledger, ocr, reports,
+from app.routers import (accounts, audit_log, auth, claims, departments, documents, events, ledger, ocr, reports,
                          student_import, students)
 
 if settings.jwt_secret_problem:
@@ -50,6 +50,7 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list, allo
                    allow_headers=["Authorization", "Content-Type"],
                    expose_headers=["Content-Disposition", "X-Evidence"], max_age=600)
 app.include_router(auth.router)
+app.include_router(accounts.router)
 app.include_router(student_import.router)    # before /students/{usn}
 app.include_router(students.router)
 app.include_router(departments.router)

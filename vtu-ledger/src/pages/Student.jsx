@@ -189,7 +189,7 @@ function EventDetail({ event: e }) {
       </DrawerSection>
       <Notice tone="info">
         Advertised points are what the organiser expects to award. The official amount is decided by the Dean and appears in your ledger once awarded.
-        {e.club_id ? ' Club requests are verified by the club before the Dean decides.' : ' Requests for non-club activities go straight to the Dean.'}
+        {e.club_id ? ' The club checks your request before the Dean decides; if the club has no lead at the moment, it goes straight to the Dean.' : ' Requests for non-club activities go straight to the Dean.'}
       </Notice>
       {url && <a href={url} target="_blank" rel="noopener noreferrer" className={LINK}>Open the registration page</a>}
     </>

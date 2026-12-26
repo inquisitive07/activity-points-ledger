@@ -19,7 +19,7 @@ from app.db import get_db
 from app.models import (AuditLog, Document, PointLedger, PointRequest, Role, Student, UserAccount)
 from app.permissions import (can_manage_event, document_scope, ledger_scope, request_scope, require_roles,
                              student_scope)
-from app.security import ALGORITHM, decode_token
+from app.security import ALGORITHM, decode_token, fingerprint
 
 PW = "vtu@123"
 DEAN, STUDENT, HOD_CS, HOD_EC, ROBOTICS = ("dean@vtu.edu.in", "student@vtu.edu.in", "hod@vtu.edu.in",
@@ -52,9 +52,11 @@ def last_audit_id(db):
     return db.scalar(select(AuditLog.audit_id).order_by(AuditLog.audit_id.desc()).limit(1)) or 0
 
 
-def forge(sub=DEAN, *, secret=None, exp_delta=timedelta(hours=1), drop=(), **extra):
+def forge(db, sub=DEAN, *, secret=None, exp_delta=timedelta(hours=1), drop=(), **extra):
     now = datetime.now(timezone.utc)
-    claims = {"sub": sub, "role": "DEAN", "iat": now, "exp": now + exp_delta, "jti": uuid.uuid4().hex, **extra}
+    account = db.get(UserAccount, sub)
+    claims = {"sub": sub, "role": "DEAN", "iat": now, "exp": now + exp_delta, "jti": uuid.uuid4().hex,
+              "pwd": fingerprint(account.password_hash if account else ""), **extra}
     for key in drop:
         claims.pop(key)
     return jwt.encode(claims, secret or settings.jwt_secret, algorithm=ALGORITHM)
@@ -140,16 +142,19 @@ def test_login_input_is_validated(client):
 
 # --- token validation ---------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("token", [
-    "junk",
-    forge(exp_delta=timedelta(minutes=-1)),                               # expired
-    forge(secret="a-different-secret-of-sufficient-length"),             # bad signature
-    forge(drop=("jti",)),                                                 # missing required claim
-    forge(drop=("exp",)),
-    forge(sub="nobody@vtu.edu.in"),                                       # no such account
-    jwt.encode({"sub": DEAN, "iat": 0, "exp": 9999999999, "jti": "x"}, None, algorithm="none"),  # unsigned
+@pytest.mark.parametrize("change", [
+    dict(exp_delta=timedelta(minutes=-1)),                                # expired
+    dict(secret="a-different-secret-of-sufficient-length"),              # bad signature
+    dict(drop=("jti",)),                                                  # missing required claim
+    dict(drop=("exp",)),
+    dict(drop=("pwd",)),                                                  # issued before passwords were tied to tokens
+    dict(pwd=fingerprint("another hash")),                                # issued for an earlier password
+    dict(sub="nobody@vtu.edu.in"),                                        # no such account
+    None,
 ])
-def test_invalid_tokens_are_rejected(client, token):
+def test_invalid_tokens_are_rejected(client, db, change):
+    assert client.get("/auth/me", headers=bearer(forge(db))).status_code == 200      # the unchanged token is fine
+    token = "junk" if change is None else forge(db, **change)
     r = client.get("/auth/me", headers=bearer(token))
     assert r.status_code == 401 and r.headers["www-authenticate"] == "Bearer"
 
@@ -159,9 +164,14 @@ def test_missing_token_is_rejected(client):
     assert client.get("/auth/me", headers={"Authorization": "Basic abc"}).status_code == 401
 
 
-def test_role_claim_is_not_trusted(client):
+def test_an_unsigned_token_is_rejected(client, db):
+    claims = jwt.decode(forge(db), options={"verify_signature": False})
+    assert client.get("/auth/me", headers=bearer(jwt.encode(claims, None, algorithm="none"))).status_code == 401
+
+
+def test_role_claim_is_not_trusted(client, db):
     """A validly signed token's role claim is ignored: the role always comes from user_account."""
-    token = forge(sub=STUDENT)                       # claims DEAN, but the account is a STUDENT
+    token = forge(db, sub=STUDENT)                       # claims DEAN, but the account is a STUDENT
     r = client.get("/auth/me", headers=bearer(token))
     assert r.status_code == 200 and r.json()["role"] == "STUDENT"
     assert [s["usn"] for s in client.get("/students", headers=bearer(token)).json()] == ["1RV22CS001"]
@@ -183,9 +193,9 @@ def test_logout_revokes_only_that_token_and_is_audited(client, db):
     assert client.get("/auth/me", headers=bearer(second)).status_code == 200
 
 
-def test_logout_requires_a_valid_token(client):
+def test_logout_requires_a_valid_token(client, db):
     assert client.post("/auth/logout").status_code == 401
-    assert client.post("/auth/logout", headers=bearer(forge(exp_delta=timedelta(seconds=-5)))).status_code == 401
+    assert client.post("/auth/logout", headers=bearer(forge(db, exp_delta=timedelta(seconds=-5)))).status_code == 401
 
 
 # --- secrets ------------------------------------------------------------------------------------------------------
