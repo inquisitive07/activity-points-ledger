@@ -6,8 +6,9 @@ Uploaded files use private local storage (a Docker volume); S3-compatible object
 ## Services
 | Service | Runs in | Reach it from the Mac | Reach it from other containers |
 |---|---|---|---|
+| `api-frontend` (the API the website uses, own database) | Docker | `http://localhost:8002` | – |
 | `db` (PostgreSQL 16) | Docker | `localhost:5433` (pgAdmin, psql) | `db:5432` |
-| `api` (FastAPI) | Docker, `linux/amd64` (emulated on Apple Silicon) | `http://localhost:8001` (docs: `/docs`) | `api:8000` |
+| `api` (FastAPI) | Docker, native on Intel and Apple Silicon | `http://localhost:8001` (docs: `/docs`) | `api:8000` |
 
 Port 5432 on the Mac is a separate Homebrew PostgreSQL server; it is not this project's database.
 
@@ -15,6 +16,11 @@ Volumes: `pgdata` (database files), `storage` (uploaded files), `paddle_models` 
 `docker compose stop` / `down` keep volumes; only `docker compose down -v` deletes them.
 
 ## Run
+Normally: `./start.sh` in the repository root (and `./stop.sh`). It starts everything the website needs and is safe to
+repeat. `./start.sh --build` also rebuilds the image, needed after changing `requirements*.txt` or the `Dockerfile`.
+
+The separate main API on port 8001 (database `vtu_ledger`), by hand:
+
     cp .env.example .env
     docker compose build api                              # first build is slow (OCR libraries)
     docker compose run --rm --no-deps api python scripts/ocr_smoke.py   # optional OCR health check
@@ -59,15 +65,51 @@ default; see its docstring for the transaction and file-handling sequence).
     docker compose exec api alembic current
     docker compose exec api alembic revision -m "describe change"
 
-## Schema highlights (pre-rebuild — being replaced by the 14-table schema in CLAUDE.md)
-- `point_requirements`: 100 Regular / 75 Lateral. `point_ledger`: rows are never deleted, only SUPERSEDED.
-- Partial unique index: one live (non-superseded) award per student per event.
-- Rejections must carry a reviewer comment (CHECK). HOD rows must have a department, club leads a club.
-- `request_attachments` (many files per claim) and `ledger_evidence` (evidence-only uploads on awarded rows).
-- `ocr_batches` / `ocr_records`: issue + status per record; commit lock is enforced in step 5.
-- `audit_log` is append-only (DB trigger blocks UPDATE/DELETE).
+## Schema
+The 14 tables, one view and the constraints are in `CLAUDE.md` section 5 and 18.5 and in `alembic/versions_v2/`
+(`v2_0001` baseline, `v2_0002` `point_request.claimed_event_name`, `v2_0003` `student.admission_number`).
+`alembic/versions/` is the earlier UUID schema, kept for history and never run.
 
-Next: step 2 — auth (bcrypt + JWT) and role/department scoping.
+## OCR speed
+Measured on 2026-12-26 on an 8-core Apple M3 with the 17-page Rush Hours list (455 rows found in every run):
+
+| Setup | Seconds per page | Rows with a valid ID |
+|---|---|---|
+| Before: Intel image, emulated (other programs were running) | 65.5 | 435 |
+| Native image, several pages at once | 11.7 | 441 |
+| The same with the second read (the default) | 14.1 | 442 |
+
+`OCR_PAGE_WORKERS` sets how many pages are read at once (default: half the CPUs, at most 4). It peaked at 2.8 GB of memory
+on this list; use 2 if Docker has little memory. `OCR_SECOND_READ=false` turns the second read off. `OCR_PRELOAD=true`
+loads the models at startup.
+
+## Two IDs per student
+A student has a VTU USN (`1RV24CS001`), a college admission number (`RVCE24BCS001`), or both; either identifies them at
+sign-in, in search, on signed lists and in imports (`app/student_ids.py`). Until VTU issues the USN, `student.usn` holds
+the admission number. The Dean then uses **Students > (student) > Assign USN** (`POST /students/{id}/assign-usn`);
+account, requests, awards and OCR records follow (`ON UPDATE CASCADE`), and the admission number keeps working.
+A signed list may have a `USN` column, a `SIN` / `Admission No` column, or both.
+
+## Student data (never commit it)
+    # from the repository root: a roster and an import file for one admission year, from the college workbook
+    uv run --with openpyxl python build_roster.py --year 2025 --workbook "<Basket course ....xlsx>" \
+        --output student_roster_2025.csv --import-csv student_import_2025.csv --entry-type LATERAL
+Then as Dean in the app: approve the department mappings, preview the import CSV, confirm it. Helpers (run in the
+`api-frontend` container; dry run unless `--apply`): `scripts/import_preview.py` (counts only),
+`scripts/backfill_admission_numbers.py` (adds admission numbers to registered students),
+`scripts/fill_semesters.py --academic-year 2026 --term odd` (fills blank semesters from the admission year; an assumption),
+`scripts/demo_student_accounts.py` (demo logins for one admission year).
+
+## Clubs
+`app/data/clubs.json` is the reviewable list. `scripts/import_clubs.py --database vtu_ledger_frontend` shows what would
+change; `--apply` writes it. The demo clubs are renamed in place, so their events, awards and logins stay. New clubs have
+no login until a Club Lead account is made for them.
+
+## Reports
+    GET /reports/students?format=csv|xlsx&department=&admission_year=&target_reached=    DEAN, HOD (own department)
+    GET /reports/requests?format=csv|xlsx&department=&status=                            DEAN, HOD (own department)
+    GET /reports/clubs?format=csv|xlsx                                                   DEAN
+Cells that a spreadsheet would run as a formula are neutralised. Each export is audited with counts and filters only.
 
 ## CP1 — Authentication and authorization
     POST /auth/login    {email, password} -> {access_token, token_type, expires_in, user}
@@ -126,7 +168,7 @@ Tests use a separate `<db>_test` database, never your real data: `docker compose
 
 ## CP4/CP5 — OCR review and the ledger commit (summary)
     POST /ocr/batches {document_id} -> 202 QUEUED; GET /ocr/batches[/{id}[/records]]; POST /ocr/batches/{id}/retry
-    PATCH /ocr/records/{id}; POST /ocr/records/{id}/confirm|dismiss|reopen; POST /ocr/batches/{id}/commit
+    PATCH /ocr/records/{id}; POST /ocr/records/{id}/accept|confirm|dismiss|reopen (all review actions: API_INTEGRATION.md); POST /ocr/batches/{id}/commit
 Dean only. OCR output is staged in `ocr_batch` / `ocr_record`; only the commit writes `point_ledger`, all or nothing.
 
 ## CP6 — Frontend integration
@@ -161,3 +203,13 @@ so tokens from port 8001 are rejected). It never reads `.env` and never touches 
 `vtu_ledger_frontend`. Use `--no-deps` so the running `db`/`api` containers are not recreated. Plain
 `docker compose ...` commands without `-f docker-compose.frontend.yml` report `api-frontend` as an orphan; that is
 harmless (do not pass `--remove-orphans` unless you mean to remove it). Never use `down -v`.
+
+**Before a demo:** `./scripts/check_demo_env.sh` (read-only) checks that the React `.env` points at 8002, that
+`api-frontend` uses `vtu_ledger_frontend`, that `/health` is 200, and that CORS allows `http://localhost:5173`.
+
+**After pulling a new migration:** the container runs `alembic upgrade head` only when it starts, but `--reload`
+loads new code at once, so new code can meet an old schema. `/health` then answers **503 `schema_out_of_date`**
+(and the startup log says so) instead of `ok`, and affected endpoints return a readable 500 naming both revisions.
+Apply it with `docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend alembic upgrade head`.
+Unhandled server errors are returned as JSON 500s inside CORS (`app/errors.py`), so the browser shows the real error
+instead of "Cannot reach the server".

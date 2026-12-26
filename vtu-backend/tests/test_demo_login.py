@@ -59,7 +59,7 @@ def test_a_usn_is_normalised_and_the_token_names_the_account_email(client):
     ("1RV22CS001", "wrong"),                      # wrong password
     ("1RV24XQ999", PW),                           # no such student
     ("1RV22CS003", PW),                           # a registered student without a login account (or unknown)
-    ("RVCE24XQR001", PW),                         # not an approved USN format
+    ("RVCE24XQR001", PW),                         # an admission number nobody has
     ("DEAN", PW),                                 # not an email and not a USN
 ])
 def test_bad_usn_sign_ins_look_the_same(client, identifier, password):

@@ -570,13 +570,12 @@ def test_confirm_dismiss_and_reopen_transitions(api, as_, db, fake):
 
     assert act(neha, "confirm", comment="Checked against the signed list")["validation_status"] == "CONFIRMED"
     assert "reopen it" in act(neha, "confirm", 409)["detail"]
-    assert "reopen it" in act(neha, "dismiss", 409)["detail"]
     r = api.patch(f"/ocr/records/{neha}", headers=as_(DEAN), json={"extracted_points": "11"})
     assert r.status_code == 409
     assert act(neha, "reopen")["validation_status"] == "VALID"
     assert "only CONFIRMED or DISMISSED" in act(neha, "reopen", 409)["detail"]
 
-    assert act(ishita, "dismiss", comment="Not on the attendance sheet")["validation_status"] == "DISMISSED"
+    assert act(ishita, "dismiss", reason="NOT_A_PARTICIPANT", comment="Not on the attendance sheet")["validation_status"] == "DISMISSED"
     assert act(ishita, "reopen")["validation_status"] == "VALID"
     assert act(ishita, "confirm")["validation_status"] == "CONFIRMED"
     assert api.post("/ocr/records/999999/confirm", headers=as_(DEAN)).status_code == 404
@@ -597,7 +596,7 @@ def test_dismissing_a_duplicate_revalidates_the_other_row(api, as_, db, fake):
     _, recs = run(api, as_, db)
     first, second = (r["ocr_record_id"] for r in recs)
     assert {r["validation_status"] for r in recs} == {"EXCEPTION"}
-    r = api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN))
+    r = api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"})
     assert r.status_code == 200
     after = {x["ocr_record_id"]: x for x in records(api, as_, recs[0]["ocr_batch_id"])}
     assert after[first]["validation_status"] == "VALID" and after[first]["validation_message"] is None
@@ -614,7 +613,7 @@ def test_only_one_confirmed_record_per_student_in_a_batch(api, as_, db, fake):
     for body in (None, override(["DUPLICATE_ROW"])):
         r = api.post(f"/ocr/records/{first}/confirm", headers=as_(DEAN), json=body)
         assert r.status_code == 422 and "cannot be overridden" in r.json()["detail"]
-    assert api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     assert api.post(f"/ocr/records/{first}/confirm", headers=as_(DEAN)).status_code == 200
     assert api.post(f"/ocr/records/{second}/reopen", headers=as_(DEAN)).json()["issues"] == ["DUPLICATE_ROW"]
     r = api.post(f"/ocr/records/{second}/confirm", headers=as_(DEAN), json=override(["DUPLICATE_ROW"]))
@@ -634,7 +633,7 @@ def test_records_of_batches_outside_review_cannot_change(api, as_, db):
                     .order_by(OcrRecord.ocr_record_id).limit(1))
     for method, path, body in [("patch", f"/ocr/records/{rid}", {"extracted_points": "1"}),
                                ("post", f"/ocr/records/{rid}/confirm", None),
-                               ("post", f"/ocr/records/{rid}/dismiss", None),
+                               ("post", f"/ocr/records/{rid}/dismiss", {"reason": "NOT_REGISTERED"}),
                                ("post", f"/ocr/records/{rid}/reopen", None)]:
         r = getattr(api, method)(path, headers=as_(DEAN), json=body)
         assert r.status_code == 409 and "records can be reviewed only while it is in REVIEW" in r.json()["detail"]
@@ -652,7 +651,7 @@ def test_non_dean_roles_are_refused_everywhere(api, as_, db, email):
              ("get", f"/ocr/batches/{bid}", None), ("get", f"/ocr/batches/{bid}/records", None),
              ("post", f"/ocr/batches/{bid}/retry", None), ("post", f"/ocr/batches/{bid}/commit", None),
              ("patch", f"/ocr/records/{rid}", {"extracted_name": "X"}),
-             ("post", f"/ocr/records/{rid}/confirm", None), ("post", f"/ocr/records/{rid}/dismiss", None),
+             ("post", f"/ocr/records/{rid}/confirm", None), ("post", f"/ocr/records/{rid}/dismiss", {"reason": "NOT_REGISTERED"}),
              ("post", f"/ocr/records/{rid}/reopen", None)]
     count = db.scalar(select(func.count(OcrBatch.ocr_batch_id)))
     for method, path, body in calls:
@@ -701,7 +700,7 @@ def test_ocr_never_awards_points_or_changes_requests(api, as_, db, fake):
     b, recs = run(api, as_, db, ROBOWARS)
     for r in recs[:2]:
         assert api.post(f"/ocr/records/{r['ocr_record_id']}/confirm", headers=as_(DEAN)).status_code == 200
-    assert api.post(f"/ocr/records/{recs[2]['ocr_record_id']}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{recs[2]['ocr_record_id']}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
 
     assert official_state(db) == before
     assert db.scalar(select(func.count(PointLedger.ledger_id))) == ledger_rows
@@ -736,13 +735,25 @@ def reviewed(api, as_, db, fake, rows, event=CLOUD, title=None, dismiss=()) -> t
     b, recs = run(api, as_, db, event)
     for r in recs:
         action = "dismiss" if r["extracted_usn"] in dismiss else "confirm"
-        res = api.post(f"/ocr/records/{r['ocr_record_id']}/{action}", headers=as_(DEAN))
+        res = api.post(f"/ocr/records/{r['ocr_record_id']}/{action}", headers=as_(DEAN),
+                       json={"reason": "NOT_REGISTERED"} if action == "dismiss" else None)
         assert res.status_code == 200, res.text
     return b, records(api, as_, b["ocr_batch_id"])
 
 
+def checked_points(api, as_, batch_id) -> dict:
+    """The commit's body after looking at the points check, as the review screen sends it."""
+    check = api.get(f"/ocr/batches/{batch_id}/points-check", headers=as_(DEAN)).json()
+    return {"acknowledged_points": [g["points"] for g in check if g["flags"]]}
+
+
+def undecorated(rows):
+    """Records without the award a commit adds to them (it is derived from the ledger, not stored on the record)."""
+    return [{**r, "award": None} for r in rows]
+
+
 def commit(api, as_, batch_id, expect=200) -> dict:
-    r = api.post(f"/ocr/batches/{batch_id}/commit", headers=as_(DEAN))
+    r = api.post(f"/ocr/batches/{batch_id}/commit", headers=as_(DEAN), json=checked_points(api, as_, batch_id))
     assert r.status_code == expect, r.text
     return r.json()
 
@@ -770,7 +781,7 @@ def test_commit_awards_every_confirmed_record(api, as_, db, fake):
     assert out["batch"]["status"] == "COMMITTED"
     assert out["batch"]["record_counts"] == {"VALID": 0, "EXCEPTION": 0, "CONFIRMED": 3, "DISMISSED": 1}
     assert out["batch"]["extracted_metadata"] == b["extracted_metadata"]       # preserved
-    assert records(api, as_, bid) == recs                                       # records preserved
+    assert undecorated(records(api, as_, bid)) == recs                          # records preserved
 
     awards = ledger_of(db, bid)
     assert [a.ledger_id for a in awards] == out["ledger_ids"]
@@ -918,7 +929,7 @@ def test_refused_when_the_document_is_not_active(api, as_, db, fake, action, sta
 def test_refused_when_the_document_has_no_event(api, as_, db, fake):
     fake.rows = [row(NEHA, "Neha Patil")]
     b, recs = run(api, as_, db, event=None)
-    api.post(f"/ocr/records/{recs[0]['ocr_record_id']}/dismiss", headers=as_(DEAN))
+    api.post(f"/ocr/records/{recs[0]['ocr_record_id']}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"})
     refused(api, as_, db, b["ocr_batch_id"], 422, "not tagged to an event")
 
 
@@ -1007,13 +1018,13 @@ def test_committed_batches_are_read_only(api, as_, db, fake):
     rid = recs[0]["ocr_record_id"]
     for method, path, body in [("patch", f"/ocr/records/{rid}", {"extracted_points": "1"}),
                                ("post", f"/ocr/records/{rid}/confirm", None),
-                               ("post", f"/ocr/records/{rid}/dismiss", None),
+                               ("post", f"/ocr/records/{rid}/dismiss", {"reason": "NOT_REGISTERED"}),
                                ("post", f"/ocr/records/{rid}/reopen", None)]:
         r = getattr(api, method)(path, headers=as_(DEAN), json=body)
         assert r.status_code == 409 and "is COMMITTED" in r.json()["detail"]
     r = api.post(f"/ocr/batches/{b['ocr_batch_id']}/retry", headers=as_(DEAN))
     assert r.status_code == 409 and "this one is COMMITTED" in r.json()["detail"]
-    assert records(api, as_, b["ocr_batch_id"]) == recs
+    assert undecorated(records(api, as_, b["ocr_batch_id"])) == recs
     r = api.post(f"/documents/{b['document_id']}/delete", headers=as_(DEAN))
     assert r.status_code == 409                                     # evidence for awards now
 

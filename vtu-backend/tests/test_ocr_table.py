@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from app.ocr import ExtractionError
+from app.ocr.usn_policy import OFFICIAL_1RV
 from app.ocr.table import TextLine, header_order, parse_row, rows_from_lines
 from app.ocr.validation import usn_format_ok
 
@@ -58,8 +59,8 @@ def usn_first_rows(rows, page=1, y0=200):
     return lines
 
 
-CLEAN = [(1, "Monisha S", "1RV23EC081", "15"), (2, "Shreyank DK", "1RV24CI119", "15"),
-         (3, "Pranjal Malaiya", "1RV24IM031", "10"), (4, "Fathima Imran", "1RV24CS085", "7.5")]
+CLEAN = [(1, "Kavitha R", "1RV23EC981", "15"), (2, "Tarunesh BL", "1RV24CI919", "15"),
+         (3, "Suhasan Kolkere", "1RV24IM931", "10"), (4, "Zareena Usmaan", "1RV24CS985", "7.5")]
 
 
 def one(ex, usn):
@@ -88,7 +89,7 @@ def test_real_rvce_layout_sl_no_name_usn_points():                              
 
 
 def test_the_usn_is_never_swallowed_into_the_name():
-    """The audit's defect: 'Name USN Points' order produced name='Monisha S 1RV23EC081' and no USN."""
+    """The audit's defect: 'Name USN Points' order produced name='Kavitha R 1RV23EC981' and no USN."""
     for rows in (CLEAN, CLEAN[:2]):          # 4 rows learn the columns from geometry, 2 rows fall back to tokens
         ex = rows_from_lines(header(RVCE) + rvce_rows(rows), 1)
         assert all(r.usn and r.usn not in (r.name or "") for r in ex.rows)
@@ -106,8 +107,8 @@ def test_merged_single_line_rows_use_the_header_order():
 
 # --- C / D: names ---------------------------------------------------------------------------------------------------
 
-NAMES = ["Shyamal Laxman Hanabar", "Atreya A", "Vandana Pranavi A M", "M.Tejeswar Reddy", "S Saivennela", "A P Vikas",
-         "ARUN KUMAR GV", "Anand R. Patil"]
+NAMES = ["Kushaal Raghav Benakur", "Omkara B", "Sanjana Krithvi B N", "K.Lokeswar Naiduu", "K Harimanasa", "B K Tejus",
+         "HARI MOHAN BT", "Vinod S. Kulal"]
 
 
 @pytest.mark.parametrize("merged", [False, True])
@@ -165,14 +166,14 @@ def test_dates_signature_numbers_page_numbers_and_letterhead_are_not_participant
 def test_junk_between_rows_does_not_disturb_row_numbering_or_columns():
     lines = header(RVCE) + rvce_rows(CLEAN[:2]) + [cell("27/10/25", 700, 280)] + rvce_rows(CLEAN[2:], y0=320)
     ex = rows_from_lines(lines, 1)
-    assert [(r.row_number, r.usn) for r in ex.rows] == [(1, "1RV23EC081"), (2, "1RV24CI119"), (3, "1RV24IM031"),
-                                                         (4, "1RV24CS085")]
+    assert [(r.row_number, r.usn) for r in ex.rows] == [(1, "1RV23EC981"), (2, "1RV24CI919"), (3, "1RV24IM931"),
+                                                         (4, "1RV24CS985")]
 
 
 # --- J: continuation pages ------------------------------------------------------------------------------------------
 
 def test_continuation_pages_without_a_header_use_the_column_order_and_their_own_column_positions():   # J
-    page2 = [(5, "Atreya A", "1RV22ME035", "15"), (6, "Pallavi BG", "1RV22CS134", "15"),
+    page2 = [(5, "Omkara B", "1RV22ME035", "15"), (6, "Pallavi BG", "1RV22CS134", "15"),
              (7, "Dakshak Pradeep", "1RV23CV017", "12"), (8, "Rohan Das", "1RV22CS011", "5")]
     lines = header(RVCE) + rvce_rows(CLEAN) + [cell("List of Students", 60, 100, page=1, w=300)]
     lines += rvce_rows(page2, page=2, shift=-35)                    # a scan that is shifted on the second page
@@ -194,24 +195,24 @@ def test_a_repeated_header_on_a_later_page_is_not_a_row():
 
 def test_missing_usn_cell_keeps_the_row_for_the_dean():                          # K
     rows = rvce_rows(CLEAN[:3])
-    rows += table_row(RVCE, 340, serial=97, name="MUTTURAJ KANDEPPANOR", points="15")
+    rows += table_row(RVCE, 340, serial=97, name="BASAVRAJ HULLEPPANUR", points="15")
     ex = rows_from_lines(header(RVCE) + rows, 1)
     last = ex.rows[-1]
-    assert (last.usn, last.name, last.points) == (None, "MUTTURAJ KANDEPPANOR", "15")
+    assert (last.usn, last.name, last.points) == (None, "BASAVRAJ HULLEPPANUR", "15")
     assert "2 value(s)" in last.structure_issue
 
 
 def test_missing_usn_in_a_merged_line():
-    lines = [cell("Sl No Name USN Points", 60, 150, w=800), cell("97 MUTTURAJ KANDEPPANOR 15", 60, 200, w=800)]
+    lines = [cell("Sl No Name USN Points", 60, 150, w=800), cell("97 BASAVRAJ HULLEPPANUR 15", 60, 200, w=800)]
     last = rows_from_lines(lines, 1).rows[0]
-    assert (last.usn, last.name, last.points) == (None, "MUTTURAJ KANDEPPANOR", "15")
+    assert (last.usn, last.name, last.points) == (None, "BASAVRAJ HULLEPPANUR", "15")
 
 
 def test_missing_points_cell_keeps_the_row_for_the_dean():                       # L
-    rows = rvce_rows(CLEAN[:3]) + table_row(RVCE, 340, serial=4, name="Aditya Suresh Moolya", usn="1RV24AS004")
+    rows = rvce_rows(CLEAN[:3]) + table_row(RVCE, 340, serial=4, name="Nikhil Mahesh Bangeri", usn="1RV24AS904")
     ex = rows_from_lines(header(RVCE) + rows, 1)
     last = ex.rows[-1]
-    assert (last.usn, last.name, last.points) == ("1RV24AS004", "Aditya Suresh Moolya", None)
+    assert (last.usn, last.name, last.points) == ("1RV24AS904", "Nikhil Mahesh Bangeri", None)
 
 
 def test_missing_name_cell_keeps_the_row_for_the_dean():
@@ -221,7 +222,7 @@ def test_missing_name_cell_keeps_the_row_for_the_dean():
 
 
 MISREAD = ["1rvcs24113", "IRV24CS093", "'1RV24EI400", "1RV24C1058", "1RV22MEO83", "1RV/4CS113", "1RV24BCS231",
-           "RVCE25BBT401", "Irv22cv015"]
+           "RVCE25BBT4O1", "Irv22cv015"]
 
 
 def test_invalid_and_misread_usns_are_passed_on_exactly_as_read():              # M
@@ -232,12 +233,12 @@ def test_invalid_and_misread_usns_are_passed_on_exactly_as_read():              
 
 
 def test_a_phone_number_or_a_name_in_the_usn_cell_stays_in_the_usn_column():
-    rows = rvce_rows(CLEAN[:3]) + table_row(RVCE, 340, serial=586, name="Ayush M S", usn="9986811551", points="15")
-    rows += table_row(RVCE, 380, serial=235, name="Gayithri BR", usn="Gayithri BR", points="15")
+    rows = rvce_rows(CLEAN[:3]) + table_row(RVCE, 340, serial=586, name="Tejas K N", usn="9000000001", points="15")
+    rows += table_row(RVCE, 380, serial=235, name="Sumathee KR", usn="Sumathee KR", points="15")
     ex = rows_from_lines(header(RVCE) + rows, 1)
     phone, twin = ex.rows[-2:]
-    assert (phone.usn, phone.name) == ("9986811551", "Ayush M S")
-    assert (twin.usn, twin.name) == ("Gayithri BR", "Gayithri BR")
+    assert (phone.usn, phone.name) == ("9000000001", "Tejas K N")
+    assert (twin.usn, twin.name) == ("Sumathee KR", "Sumathee KR")
 
 
 def test_handwriting_read_between_columns_is_kept_out_of_the_usn_and_stays_in_the_raw_cells():
@@ -264,11 +265,11 @@ def test_rows_with_different_point_values_keep_each_value():                    
 def test_raw_text_cells_and_coordinates_are_preserved():
     ex = rows_from_lines(header(RVCE) + rvce_rows(CLEAN), 1)
     first = ex.rows[0]
-    assert first.raw["text"] == "1 Monisha S 1RV23EC081 15"
-    assert [(c["text"], c["box"][0]) for c in first.raw["cells"]] == [("1", 60.0), ("Monisha S", 140.0),
-                                                                       ("1RV23EC081", 640.0), ("15", 820.0)]
+    assert first.raw["text"] == "1 Kavitha R 1RV23EC981 15"
+    assert [(c["text"], c["box"][0]) for c in first.raw["cells"]] == [("1", 60.0), ("Kavitha R", 140.0),
+                                                                       ("1RV23EC981", 640.0), ("15", 820.0)]
     assert all(len(c["box"]) == 4 and c["confidence"] == 0.99 for c in first.raw["cells"])
-    assert first.raw["columns"] == {"serial": "1", "name": "Monisha S", "usn": "1RV23EC081", "points": "15"}
+    assert first.raw["columns"] == {"serial": "1", "name": "Kavitha R", "usn": "1RV23EC981", "points": "15"}
     assert first.confidence == 0.99
 
 
@@ -302,12 +303,12 @@ def test_points_before_name_layout_is_read_with_its_own_order():
 
 
 def test_parse_row_uses_the_given_column_order():
-    assert parse_row(["Monisha", "S", "1RV23EC081", "15"], ("serial", "name", "usn", "points")) == (
-        "1RV23EC081", "Monisha S", "15", None)
-    assert parse_row(["1", "Monisha", "S", "1RV23EC081", "15"], ("serial", "name", "usn", "points")) == (
-        "1RV23EC081", "Monisha S", "15", None)
-    assert parse_row(["1RV23EC081", "Monisha", "S", "15"]) == ("1RV23EC081", "Monisha S", "15", None)
-    assert parse_row(["Monisha", "S", "15"]) == (None, "Monisha S", "15", None)       # 3 values: no structure issue
+    assert parse_row(["Kavitha", "R", "1RV23EC981", "15"], ("serial", "name", "usn", "points")) == (
+        "1RV23EC981", "Kavitha R", "15", None)
+    assert parse_row(["1", "Kavitha", "R", "1RV23EC981", "15"], ("serial", "name", "usn", "points")) == (
+        "1RV23EC981", "Kavitha R", "15", None)
+    assert parse_row(["1RV23EC981", "Kavitha", "R", "15"]) == ("1RV23EC981", "Kavitha R", "15", None)
+    assert parse_row(["Kavitha", "R", "15"]) == (None, "Kavitha R", "15", None)       # 3 values: no structure issue
     assert parse_row(["27/10/25"]) == (None, "27/10/25", None, "Row has 1 value(s); expected USN, NAME and POINTS")
 
 
@@ -333,7 +334,9 @@ def test_real_layout_fixture():
     assert ex.pages_processed == data["pages"] and ex.metadata["column_order"] == ["serial", "name", "usn", "points"]
     assert len(ex.rows) == expect["rows"]
     assert sum(1 for r in ex.rows if r.usn) == expect["rows_with_usn"]
-    assert sum(1 for r in ex.rows if usn_format_ok("".join((r.usn or "").upper().split()))) == expect["rows_official_usn"]
+    ids = ["".join((r.usn or "").upper().split()) for r in ex.rows]
+    assert sum(bool(OFFICIAL_1RV.pattern.fullmatch(i)) for i in ids) == expect["rows_official_usn"]
+    assert sum(map(usn_format_ok, ids)) == expect["rows_official_usn"] + 6            # and six admission numbers
     assert sum(1 for r in ex.rows if r.points) == expect["rows_with_points"]
     assert sum(1 for r in ex.rows if r.name) == expect["rows_with_name"]
     assert len(ex.metadata["unparsed_lines"]) == expect["rejected_lines"]
@@ -414,9 +417,9 @@ SPECK_PAGE = [
     ("1RV22CS001", 1.0, (411, 259, 526, 287)), ("15", 1.0, (595, 258, 627, 288)), ("3", 0.24, (607, 255, 618, 262)),
     ("Aarav Sharma", 1.0, (105, 264, 228, 293)),
     ("Diya Nair", 0.98, (105, 302, 190, 330)), ("1RV22IS014", 0.99, (411, 296, 522, 324)), ("5", 1.0, (597, 298, 618, 322)),
-    ("Shyamal Laxman Hanabar", 0.97, (108, 335, 330, 365)), ("1RV23ME041", 1.0, (411, 331, 532, 360)),
+    ("Kushaal Raghav Benakur", 0.97, (108, 335, 330, 365)), ("1RV23ME041", 1.0, (411, 331, 532, 360)),
     ("15", 1.0, (596, 331, 629, 361)),
-    ("M.Tejeswar Reddy", 1.0, (109, 373, 273, 401)), ("1RV24CS066", 1.0, (413, 366, 529, 395)), ("10", 1.0, (597, 368, 627, 393)),
+    ("K.Lokeswar Naiduu", 1.0, (109, 373, 273, 401)), ("1RV24CS066", 1.0, (413, 366, 529, 395)), ("10", 1.0, (597, 368, 627, 393)),
     ("27/10/25", 0.95, (522, 420, 608, 452)), ("24.34", 1.0, (521, 456, 582, 485)),
     ("Dean Student Affairs", 0.97, (464, 493, 643, 520)),
 ]

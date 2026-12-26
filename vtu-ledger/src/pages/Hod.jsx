@@ -4,13 +4,14 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
 import { formatPoints, progressPercent, statusLabel } from '../utils/format.js';
-import { Page, Card, Badge, Table, row, Loading, ErrorState, StatGroup, ProgressBar, FilterBar, SearchInput, Pager, usePaged, GHOST, GHOST_SM, INPUT, INPUT_AUTO, SELECTED } from '../components/ui.jsx';
+import { Page, Card, Badge, Table, row, Loading, ErrorState, StatGroup, ProgressBar, FilterBar, SearchInput, Pager, usePaged, GHOST, GHOST_SM, INPUT, INPUT_AUTO, SELECTED, StudentIds } from '../components/ui.jsx';
 import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
 import { Drawer, DrawerSection } from '../components/Drawer.jsx';
 import { StudentDrawer } from '../components/StudentDetail.jsx';
 import { DocumentList } from '../components/Documents.jsx';
 import { RequestCell, RequestEvent, RequestFacts, RequestStage, RequestTimeline, StudentCell, requestEventText } from '../components/Review.jsx';
-import { SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
+import { AdmissionYearFilter, SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
+import { ExportButtons } from '../components/ExportButtons.jsx';
 import { REQUEST_TYPES } from '../domain.js';
 
 const TARGET_FILTERS = { ALL: 'All students', BELOW: 'Below target', NEAR: 'Close to target (75%+)', REACHED: 'Target reached' };
@@ -71,7 +72,7 @@ function Overview({ students, requests, departmentName, onOpen, goTo }) {
       <Card title="Close to target" sub="Below target with at least 75% of the required points" actions={near.length > 0 && <button type="button" className={GHOST_SM} onClick={() => goTo('students', 'NEAR')}>Show all</button>}>
         <Table cols={['Student', { label: 'Semester', className: 'hidden sm:table-cell' }, 'Points', { label: '', key: 'a' }]} empty="No student is close to the target right now."
           rows={near.slice(0, 8).map((s) => row(s.usn, [
-            <div><div className="font-medium text-ink">{s.name}</div><div className="font-mono text-xs text-mute">{s.usn}</div></div>,
+            <div><div className="font-medium text-ink">{s.name}</div><StudentIds s={s} /></div>,
             semesterLabel(s.current_semester),
             <span className="whitespace-nowrap tabular-nums">{formatPoints(s.earned_points)} / {formatPoints(s.required_points)} <span className="text-xs text-mute">({formatPoints(s.remaining_points)} to go)</span></span>,
             <div className="flex justify-end"><button type="button" className={GHOST_SM} onClick={() => onOpen(s.usn)}>Open<span className="sr-only"> {s.name}</span></button></div>,
@@ -97,8 +98,9 @@ function Students({ students, target, setTarget, selected, onOpen }) {
   return (
     <Card>
       <FilterBar className="mb-4">
-        <SearchInput value={f.q} onChange={f.setQ} placeholder="Search name or USN…" label="Search students" />
+        <SearchInput value={f.q} onChange={f.setQ} placeholder="Name, USN or admission number…" label="Search students" />
         <SemesterFilter value={f.semester} onChange={f.setSemester} />
+        <AdmissionYearFilter value={f.year} onChange={f.setYear} />
         <select className={`${INPUT} w-full sm:w-52`} value={target} onChange={(e) => setTarget(e.target.value)} aria-label="Target">
           {Object.entries(TARGET_FILTERS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
         </select>
@@ -114,7 +116,7 @@ function Students({ students, target, setTarget, selected, onOpen }) {
           <Table cols={['Student', { ...semesterColumn(f.order, f.cycleOrder), className: 'hidden sm:table-cell' }, { label: 'Entry', className: 'hidden lg:table-cell' }, { label: 'Status', className: 'hidden md:table-cell' }, 'Points', { label: '', key: 'a' }]}
             empty={f.filtered || target !== 'ALL' ? 'No students match these filters.' : 'No students in your department.'}
             rows={paged.shown.map((s) => row(s.usn, [
-              <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><div className="font-mono text-xs text-mute">{s.usn}</div></div>,
+              <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><StudentIds s={s} /></div>,
               s.current_semester == null ? <span className="text-xs text-mute">{semesterLabel(null)}</span> : s.current_semester,
               statusLabel(s.entry_type),
               <Badge s={s.student_status} />,
@@ -183,9 +185,10 @@ export default function Hod() {
   const [params, setParams] = useSearchParams();
   const [tab] = useTabParam(['overview', 'students', 'requests']);
   const selected = params.get('usn');
-  const [target, setTarget] = useState('ALL');
   const [reqStatus, setReqStatus] = useState('');
   const update = (fn) => setParams((p) => { const n = new URLSearchParams(p); fn(n); return n; }, { replace: true });
+  const target = TARGET_FILTERS[params.get('target')] ? params.get('target') : 'ALL';
+  const setTarget = (v) => update((n) => { if (v === 'ALL') n.delete('target'); else n.set('target', v); });
   const setTab = (k) => update((n) => { if (k === 'overview') n.delete('tab'); else n.set('tab', k); });
   const openStudent = (usn) => update((n) => { if (usn) n.set('usn', usn); else n.delete('usn'); });
 
@@ -194,10 +197,11 @@ export default function Hod() {
   const departments = useApi(({ signal }) => api.get('/departments', { signal }), []);
   const dept = (departments.data || []).find((d) => d.department_code === user.department_code);
   const departmentName = dept ? dept.department_name : user.department_code;
-  const goTo = (k, filter) => { if (k === 'students') setTarget(filter); else setReqStatus(filter); setTab(k); };
+  const goTo = (k, filter) => { if (k !== 'students') setReqStatus(filter); update((n) => { n.set('tab', k); if (k === 'students') n.set('target', filter); }); };
 
   return (
-    <Page title={departmentName} sub={`Read-only view of ${user.department_code}: students, awards, requests and documents of your department only.`}>
+    <Page title={departmentName} sub={`Read-only view of ${user.department_code}: students, awards, requests and documents of your department only.`}
+      actions={<><ExportButtons report="students" label="Students" /><ExportButtons report="requests" label="Requests" /></>}>
       <Tabs id="hod" label="Department" value={tab} onChange={setTab} tabs={[
         { key: 'overview', label: 'Overview' },
         { key: 'students', label: 'Students', count: students.data ? students.data.length : null },

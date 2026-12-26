@@ -116,7 +116,7 @@ export async function request(path, { method = 'GET', body, query, signal, auth 
   }
 
   if (responseType === 'blob') {
-    return { blob: await res.blob(), filename: filenameFrom(res.headers.get('Content-Disposition')) };
+    return { blob: await res.blob(), filename: filenameFrom(res.headers.get('Content-Disposition')), evidence: res.headers.get('X-Evidence') };
   }
   if (res.status === 204) return null;
   const text = await res.text();

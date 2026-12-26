@@ -184,11 +184,11 @@ def test_another_admission_year_is_outside_the_roster_not_invalid():
                                                   ("RVCE24BCS001", R.UNKNOWN_USN, 2024)])
 def test_the_newer_rvce_id_format_carries_an_admission_year(read, category, year):
     """Real lists also use RVCE + yy + 3 letters + 3 digits (e.g. the 2025 intake). Such a student is of another cohort,
-    not an invalid USN; the official validation is unchanged and still rejects the format."""
+    not an invalid ID; validation accepts the format too (approved 2026-12-26)."""
     from app.ocr.validation import usn_format_ok
     m = one(read)
     assert (m.category, m.admission_year_read, m.id_format) == (category, year, "RVCE")
-    assert not usn_format_ok(m.normalized_usn)
+    assert usn_format_ok(m.normalized_usn)
 
 
 def test_duplicate_participants_are_flagged_and_all_kept():

@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     # processed there (PNG, owner-only directory) for inspection. Those images are student data: leave it unset in production.
     ocr_preprocess: bool = True
     ocr_debug_dir: str = ""
+    # Load the OCR models in the background when the API starts, so the first document does not wait for them.
+    ocr_preload: bool = False
+    # Pages read at the same time, each by its own single-threaded engine (0 = half the CPUs, at most 4). More pages at
+    # once is much faster than more threads per page; each engine needs roughly 0.5 GB of memory.
+    ocr_page_workers: int = 0
+    # Read doubtful text a second time from a sharper crop (app/ocr/paddle.py, "Second read").
+    ocr_second_read: bool = True
     # Reference roster for the Dean's roster evaluation (app/ocr/roster.py): a CSV of usn,name,program_id,admission_year
     # read into memory, never imported into the database. Student data: keep the file outside Git and readable only by
     # the API user. Unset (the default) = no roster evaluation.

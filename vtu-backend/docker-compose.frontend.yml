@@ -11,10 +11,10 @@ services:
   api-frontend:
     image: vtu-backend-api          # the image built for `api`; no separate build
     pull_policy: never
-    platform: linux/amd64
     env_file: .env.frontend
     environment:
       PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
+      OCR_PRELOAD: "true"             # load the OCR models at startup, not with the first document
     depends_on:
       db: { condition: service_healthy }
     ports: ["8002:8000"]
@@ -25,7 +25,7 @@ services:
       - ./scripts:/srv/scripts
       - storage_frontend:/srv/storage     # uploaded files for the frontend environment only
       - paddle_models:/root/.paddlex      # shared OCR model cache (downloaded models, no user data)
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
 volumes:
   storage_frontend:

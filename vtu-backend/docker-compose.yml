@@ -15,8 +15,7 @@ services:
 
   api:
     build: .
-    # PaddlePaddle publishes Linux wheels for x86_64 only, so on Apple Silicon this image runs under emulation.
-    platform: linux/amd64
+    image: vtu-backend-api          # built for this machine's own architecture (see requirements-ocr.txt)
     env_file: .env
     environment:
       PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"   # skip the slow model-host connectivity check on startup

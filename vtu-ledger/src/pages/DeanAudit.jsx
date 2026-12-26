@@ -3,8 +3,9 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
 import { formatDateTime, formatPoints, progressPercent } from '../utils/format.js';
-import { Page, Card, Field, Badge, Table, row, Loading, ErrorState, Notice, FilterBar, ProgressBar, BTN, GHOST, GHOST_SM, INPUT, INPUT_AUTO, SELECTED, Pager, usePaged } from '../components/ui.jsx';
+import { Page, Card, Field, Badge, Table, row, Loading, ErrorState, FilterBar, ProgressBar, BTN, GHOST, GHOST_SM, INPUT, INPUT_AUTO, SELECTED, Pager, usePaged, StudentIds } from '../components/ui.jsx';
 import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
+import { ExportButtons } from '../components/ExportButtons.jsx';
 import { Drawer, DrawerSection } from '../components/Drawer.jsx';
 
 /**
@@ -13,17 +14,18 @@ import { Drawer, DrawerSection } from '../components/Drawer.jsx';
  */
 const KNOWN_ACTIONS = [
   'LOGIN', 'LOGIN_FAILED', 'LOGIN_REJECTED', 'LOGOUT',
-  'STUDENT_STATUS_CHANGED', 'STUDENTS_IMPORTED', 'PROGRAM_MAPPING_VERIFIED', 'PROGRAM_MAPPING_REVOKED',
+  'STUDENT_STATUS_CHANGED', 'STUDENT_USN_ASSIGNED', 'STUDENT_ADMISSION_NUMBERS_FILLED', 'REPORT_EXPORTED', 'CLUB_CREATED', 'CLUB_UPDATED', 'STUDENTS_IMPORTED', 'PROGRAM_MAPPING_VERIFIED', 'PROGRAM_MAPPING_REVOKED',
   'EVENT_CREATED', 'EVENT_UPDATED', 'EVENT_STATUS_CHANGED',
   'DOCUMENT_UPLOADED', 'DOCUMENT_ARCHIVED', 'DOCUMENT_DELETED',
   'REQUEST_SUBMITTED', 'REQUEST_WITHDRAWN', 'REQUEST_DOCUMENT_ATTACHED', 'REQUEST_CLUB_VERIFIED', 'REQUEST_CLUB_REJECTED',
   'REQUEST_APPROVED', 'REQUEST_REJECTED', 'REQUEST_RESOLVED',
-  'LEDGER_AWARD_CREATED', 'LEDGER_AWARD_SUPERSEDED', 'LEDGER_DOCUMENT_LINKED',
+  'LEDGER_AWARD_CREATED', 'LEDGER_AWARD_SUPERSEDED', 'LEDGER_AWARD_REVOKED', 'LEDGER_DOCUMENT_LINKED',
   'OCR_BATCH_CREATED', 'OCR_BATCH_PROCESSING', 'OCR_BATCH_REVIEW_READY', 'OCR_BATCH_FAILED', 'OCR_BATCH_MARKED_FAILED',
   'OCR_BATCH_RETRIED', 'OCR_BATCH_VALID_CONFIRMED', 'OCR_BATCH_COMMITTED',
+  'OCR_BATCH_RECHECKED', 'OCR_BATCH_BULK_CONFIRMED', 'OCR_BATCH_BULK_DISMISSED', 'OCR_BATCH_BULK_REOPENED', 'OCR_BATCH_DISCARDED', 'OCR_BATCH_LATE_AWARDS', 'OCR_EVENT_ATTACHED', 'OCR_RECORD_ADDED',
   'OCR_RECORD_CORRECTED', 'OCR_RECORD_CONFIRMED', 'OCR_RECORD_DISMISSED', 'OCR_RECORD_REOPENED',
 ];
-const KNOWN_ENTITIES = ['user_account', 'student', 'event', 'document', 'point_request', 'point_ledger', 'ocr_batch', 'ocr_record', 'program_mapping'];
+const KNOWN_ENTITIES = ['user_account', 'student', 'event', 'document', 'point_request', 'point_ledger', 'ocr_batch', 'ocr_record', 'program_mapping', 'club', 'report'];
 const PAGE_SIZES = [25, 50, 100, 200];                  // backend limit is 1-200
 const EMPTY_FILTERS = { action: '', entity_type: '', entity_id: '', user_email: '' };
 
@@ -197,10 +199,8 @@ function CompletionReport() {
 
   return (
     <>
-      <Notice tone="info" title="Exports are not available yet">
-        CSV, Excel and PDF exports need backend export endpoints, which do not exist yet. These reports are view-only.
-      </Notice>
-      <Card title="Department summary" sub="Students who have reached their Activity Point target, by department">
+      <Card title="Department summary" sub="Students who have reached their Activity Point target, by department"
+        actions={<><ExportButtons report="requests" label="All requests" /><ExportButtons report="clubs" label="Club issues" /></>}>
         {error && <ErrorState error={error} title="Could not load students" onRetry={reload} />}
         {(loading && !data) || (depts.loading && !depts.data) ? <Loading label="Loading the summary…" /> : (
           <Table cols={['Department', { label: 'Students', className: 'hidden sm:table-cell' }, 'Target reached', { label: 'Below target', className: 'hidden md:table-cell' }, { label: '', key: 'a' }]} empty="No departments."
@@ -213,7 +213,7 @@ function CompletionReport() {
             ], department === d.department_code ? SELECTED : ''))} />
         )}
       </Card>
-      <Card title="Student completion">
+      <Card title="Student completion" actions={<ExportButtons report="students" label="Export this list" query={{ department, target_reached: filter === 'ALL' ? '' : String(filter === 'REACHED') }} />}>
         <FilterBar className="mb-4">
           <select className={`${INPUT} w-full sm:w-48`} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Target">
             <option value="ALL">All students</option><option value="REACHED">Target reached</option><option value="BELOW">Below target</option>
@@ -229,7 +229,7 @@ function CompletionReport() {
             <Table cols={['Student', { label: 'Dept', className: 'hidden sm:table-cell' }, { label: 'Status', className: 'hidden md:table-cell' }, 'Points', { label: 'Remaining', className: 'hidden lg:table-cell' }, 'Target']}
               empty="No students match this filter."
               rows={paged.shown.map((s) => row(s.usn, [
-                <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><div className="font-mono text-xs text-mute">{s.usn}</div></div>,
+                <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><StudentIds s={s} /></div>,
                 s.department_code, <Badge s={s.student_status} />,
                 <span className="whitespace-nowrap"><span className="font-semibold tabular-nums text-ink">{formatPoints(s.earned_points)}</span><span className="text-xs text-mute"> / {formatPoints(s.required_points)}</span></span>,
                 formatPoints(s.remaining_points),

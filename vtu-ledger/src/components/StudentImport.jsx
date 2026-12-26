@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useToast } from '../context/ToastContext.jsx';
 import { useConfirm } from '../context/ConfirmContext.jsx';
 import { api } from '../api/client.js';
-import { Card, Badge, Table, row, Stat, Pager, usePaged, Notice, BTN, GHOST, INPUT_AUTO } from './ui.jsx';
+import { Card, Badge, Table, row, Stat, Pager, usePaged, Notice, BTN, GHOST, INPUT_AUTO, StudentIds } from './ui.jsx';
 
 /** Row outcomes from the backend (student_import.ACTIONS). Only NEW rows are imported; nothing existing is changed. */
 const ACTIONS = [
@@ -103,7 +103,7 @@ export default function StudentImport({ onImported, mappingVersion }) {
         {['Select CSV', 'Preview', 'Resolve issues', 'Confirm', 'Results'].map((t, i) => <Step key={t} n={i + 1} title={t} active={stage === i + 1} done={stage > i + 1} />)}
       </ol>
       <p className="mb-4 text-sm text-mute">
-        Required columns: <span className="font-mono">{COLUMNS}</span>; optional <span className="font-mono">current_semester</span> (1–8).
+        Required columns: <span className="font-mono">{COLUMNS}</span>; optional <span className="font-mono">current_semester</span> (1–8) and <span className="font-mono">admission_number</span>. A student without a USN yet is registered under the admission number.
         Every value must come from the file: email must be the student's authorized college email, entry type REGULAR or LATERAL,
         status ACTIVE, GRADUATED, INACTIVE or ARCHIVED. USNs must be in the approved format. A PROGRAM ID is imported only when its
         department mapping is approved above. Previewing writes nothing.
@@ -171,7 +171,7 @@ export default function StudentImport({ onImported, mappingVersion }) {
           <Table cols={['Line', 'USN', 'Name', { label: 'Email', className: 'hidden lg:table-cell' }, { label: 'PROGRAM ID', className: 'hidden xl:table-cell' }, { label: 'Dept', className: 'hidden md:table-cell' }, { label: 'Entry / status / sem.', className: 'hidden lg:table-cell' }, 'Outcome']}
             empty="No rows to show."
             rows={paged.shown.map((r) => row(r.line, [
-              r.line, <span className="font-mono text-xs">{r.usn || '–'}</span>, r.name, <span className="text-xs">{r.email}</span>,
+              r.line, r.usn ? <StudentIds s={r} className="text-xs" /> : '–', r.name, <span className="text-xs">{r.email}</span>,
               <span className="text-xs">{r.program_id}</span>, r.department_code || '–',
               <span className="text-xs">{[r.entry_type, r.student_status, r.current_semester].filter(Boolean).join(' / ')}</span>,
               <div className="min-w-[12rem]">

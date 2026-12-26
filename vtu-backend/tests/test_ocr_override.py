@@ -283,7 +283,7 @@ def test_mixed_bulk_confirmation_with_overrides(api, as_, db, fake):
     assert "Diya" not in json.dumps(batch_entry.new_values) + json.dumps(entries[diya]["override"])
     # confirming is not awarding: the ledger changes only with the separate commit (after the unknown row is dismissed)
     assert official_state(db) == official
-    assert api.post(f"/ocr/records/{unknown}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{unknown}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     assert commit(api, as_, bid)["awards_created"] == 3
 
 

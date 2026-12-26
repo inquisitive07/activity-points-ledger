@@ -134,10 +134,10 @@ def degraded_jpeg():
 
 EDGE_ROWS = [
     {"name": "Neha Patil", "usn": "1RV22CD033", "points": "10"},
-    {"name": "Mutturaj Kandeppanor", "usn": None, "points": "15"},            # USN cell empty
-    {"name": "Aditya Suresh Moolya", "usn": "1RV24AS004", "points": None},    # points cell empty
+    {"name": "Basavraj Hulleppanur", "usn": None, "points": "15"},            # USN cell empty
+    {"name": "Nikhil Mahesh Bangeri", "usn": "1RV24AS904", "points": None},    # points cell empty
     {"name": "Misread Student", "usn": "1RV2CS0099", "points": "15"},         # not the official shape
-    {"name": "Ayush M S", "usn": "9986811551", "points": "15"},               # a phone number in the USN column
+    {"name": "Tejas K N", "usn": "9000000001", "points": "15"},               # a phone number in the USN column
     {"name": "Karthik Bhat", "usn": "1RV23EI419", "points": "7.5"},
     {"name": "Foreign Id", "usn": "IRV22CS001", "points": "10"},              # 'I' where '1' belongs
 ]
@@ -199,7 +199,7 @@ def test_sl_no_name_usn_points_layout_across_pages_without_repeated_headers(engi
 
 def test_multi_word_names_and_initials_survive_real_ocr(engine):
     names = {r.name for r in document(engine, rvce_pdf_continuation).rows}
-    assert {"Shyamal Laxman Hanabar", "M.Tejeswar Reddy", "A P Vikas", "Vandana Pranavi A M", "Atreya A",
+    assert {"Kushaal Raghav Benakur", "K.Lokeswar Naiduu", "B K Tejus", "Sanjana Krithvi B N", "Omkara B",
             "Pallavi BG"} <= names
 
 
@@ -239,16 +239,16 @@ def test_missing_usn_missing_points_and_misread_usns_are_kept_exactly_as_read(en
     assert (by_name["Neha Patil"].usn, by_name["Neha Patil"].points) == ("1RV22CD033", "10")
     assert (by_name["Karthik Bhat"].usn, by_name["Karthik Bhat"].points) == ("1RV23EI419", "7.5")
 
-    no_usn = by_name["Mutturaj Kandeppanor"]
+    no_usn = by_name["Basavraj Hulleppanur"]
     assert (no_usn.usn, no_usn.points) == (None, "15") and "2 value(s)" in no_usn.structure_issue
-    no_points = by_name["Aditya Suresh Moolya"]
-    assert (no_points.usn, no_points.points) == ("1RV24AS004", None) and "2 value(s)" in no_points.structure_issue
+    no_points = by_name["Nikhil Mahesh Bangeri"]
+    assert (no_points.usn, no_points.points) == ("1RV24AS904", None) and "2 value(s)" in no_points.structure_issue
 
     # Uncertain USNs are passed on unchanged: no 'I'->'1', no repair of the short number, no phone-number guess.
     assert by_name["Misread Student"].usn == "1RV2CS0099"
     assert by_name["Foreign Id"].usn == "IRV22CS001"
-    assert by_name["Ayush M S"].usn == "9986811551"
-    assert not any(usn_format_ok(by_name[n].usn) for n in ("Misread Student", "Foreign Id", "Ayush M S"))
+    assert by_name["Tejas K N"].usn == "9000000001"
+    assert not any(usn_format_ok(by_name[n].usn) for n in ("Misread Student", "Foreign Id", "Tejas K N"))
     assert all(by_name[n].raw["columns"]["usn"] == by_name[n].usn for n in ("Misread Student", "Foreign Id"))
     assert_non_rows_rejected(ex, 1)
 
@@ -277,7 +277,7 @@ PIPELINE_ROWS = [
     {"name": "Karthik Bhat", "usn": KARTHIK, "points": "7.5"},
     {"name": "Sanjay Kumar", "usn": "1RV22CS999", "points": "10"},                 # well formed, not a student
     {"name": "Zubin Mehta", "usn": "1RV22CS001", "points": "10"},                  # a student, but another name
-    {"name": "Mutturaj Kandeppanor", "usn": None, "points": "15"},
+    {"name": "Basavraj Hulleppanur", "usn": None, "points": "15"},
     {"name": "Foreign Id", "usn": "IRV22CS001", "points": "10"},
 ]
 
@@ -319,7 +319,7 @@ def test_real_ocr_through_validation_matching_and_staging(engine, api, as_, db):
     assert mismatch["matched_student_usn"] == "1RV22CS001" and "Name mismatch" in mismatch["validation_message"]
     misread = by_usn(recs, "IRV22CS001")
     assert misread["matched_student_usn"] is None and "Invalid USN format" in misread["validation_message"]
-    no_usn = next(r for r in recs if r["extracted_name"] == "Mutturaj Kandeppanor")
+    no_usn = next(r for r in recs if r["extracted_name"] == "Basavraj Hulleppanur")
     assert no_usn["extracted_usn"] is None and "Missing USN" in no_usn["validation_message"]
     assert all(r["page_number"] in (1, 2) for r in recs)
 
@@ -335,7 +335,7 @@ E2E_ROWS = [
     {"name": "Karthik Bhat", "usn": KARTHIK, "points": "7.5"},
     {"name": "Sanjay Kumar", "usn": "1RV22CS999", "points": "10"},                 # not a registered student
     {"name": "Aarav Sharma", "usn": "IRV22CS001", "points": "15"},                 # 'I' printed where '1' belongs
-    {"name": "Mutturaj Kandeppanor", "usn": None, "points": "15"},                 # USN cell empty
+    {"name": "Basavraj Hulleppanur", "usn": None, "points": "15"},                 # USN cell empty
 ]
 
 
@@ -374,7 +374,7 @@ def test_synthetic_end_to_end_from_upload_to_the_students_view(engine, api, as_,
     assert by_usn(recs, "1RV22CS999")["issues"] == ["UNKNOWN_USN"]
     misread = by_usn(recs, "IRV22CS001")
     assert misread["issues"] == ["INVALID_USN"] and misread["matched_student_usn"] is None
-    no_usn = next(r for r in recs if r["extracted_name"] == "Mutturaj Kandeppanor")
+    no_usn = next(r for r in recs if r["extracted_name"] == "Basavraj Hulleppanur")
     assert "MISSING_USN" in no_usn["issues"]
 
     # 6. the event warning blocks every step toward an award until the Dean acknowledges it with a reason
@@ -401,7 +401,7 @@ def test_synthetic_end_to_end_from_upload_to_the_students_view(engine, api, as_,
                     json={"comment": "Checked against the printed list", "override": True,
                           "acknowledged_warnings": ["SELECTED_STUDENT_DIFFERS"]}).status_code == 200
     for rec in (by_usn(recs, "1RV22CS999"), no_usn):
-        assert api.post(f"/ocr/records/{rec['ocr_record_id']}/dismiss", headers=as_(DEAN)).status_code == 200
+        assert api.post(f"/ocr/records/{rec['ocr_record_id']}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
 
     # 9-10. commit: one transaction writes the official awards, each linked to the signed list
     out = commit(api, as_, bid)

@@ -3,9 +3,9 @@
  * Rules live in vtu-backend/app/services/ocr.py; this screen never decides what may be awarded, it explains it and
  * shows the backend's answer. OCR and confirmation only stage records: only the commit writes POINT_LEDGER.
  *
- * Batch:  QUEUED -> PROCESSING -> REVIEW | FAILED;  REVIEW -> COMMITTED.  FAILED -> retry (new batch).
+ * Batch:  QUEUED -> PROCESSING -> REVIEW | FAILED;  REVIEW -> COMMITTED | DISCARDED.  FAILED -> retry (new batch).
  *         QUEUED/PROCESSING stuck past OCR_STALE_MINUTES -> mark-failed -> FAILED -> retry.
- * Record: VALID | EXCEPTION -> confirm -> CONFIRMED;  -> dismiss -> DISMISSED;  -> correct -> re-validated.
+ * Record: VALID | EXCEPTION -> confirm -> CONFIRMED;   -> reject (dismiss) -> DISMISSED;  -> correct -> re-validated.
  *         CONFIRMED | DISMISSED -> reopen -> re-validated (VALID | EXCEPTION). Only while the batch is in REVIEW.
  */
 import { Fragment, useEffect, useRef, useState } from 'react';
@@ -17,29 +17,36 @@ import { api } from '../api/client.js';
 import { ACCEPT_ATTR, fileProblem, uploadDocument } from '../api/documents.js';
 import { useApi } from '../hooks/useApi.js';
 import { useNow, usePoll } from '../hooks/usePoll.js';
+import { announceInTitle } from '../utils/title.js';
+import { SearchSelect } from '../components/SearchSelect.jsx';
 import { formatBytes, formatDateTime, formatDuration, formatPoints, statusLabel } from '../utils/format.js';
 import { Page, Card, Field, Stat, StatGroup, Badge, Table, row, Loading, ErrorState, Notice, FilterBar, ProgressBar, Pager, usePaged, BTN, BTN_SM, GHOST, GHOST_SM, INPUT, INPUT_AUTO, SELECTED } from '../components/ui.jsx';
 import { StudentPicker } from '../components/StudentPicker.jsx';
 import { DocumentPreview } from '../components/Documents.jsx';
+import { useRevokeAward } from '../components/useRevokeAward.jsx';
+import { AddRow, AttachEvent, LateAwards, PointsCheck, RecheckNotice, SourceDrawer, useDiscard } from '../components/ocr/BatchActions.jsx';
+import { OneByOne } from '../components/ocr/OneByOne.jsx';
+import { Decision, editedNote, ReadDetails, useReject } from '../components/ocr/shared.jsx';
 
-const BATCH_STATUSES = ['QUEUED', 'PROCESSING', 'REVIEW', 'COMMITTED', 'FAILED'];
+const BATCH_STATUSES = ['QUEUED', 'PROCESSING', 'REVIEW', 'COMMITTED', 'FAILED', 'DISCARDED'];
 const IN_FLIGHT = ['QUEUED', 'PROCESSING'];
 const RECORD_STATUSES = ['VALID', 'EXCEPTION', 'CONFIRMED', 'DISMISSED'];
 const OPEN = ['VALID', 'EXCEPTION'];
 /** Issues that block confirmation, even with an override (backend validation.BLOCKING_ISSUES; each record also carries
  *  its own blocking_issues and confirm_mode from the backend, which decide the buttons). Colour only. */
-const BLOCKING = ['MISSING_USN', 'INVALID_USN', 'UNKNOWN_USN', 'UNMATCHED_LOW_CONFIDENCE', 'MISSING_POINTS', 'INVALID_POINTS', 'DUPLICATE_ROW', 'POSSIBLE_DUPLICATE_AWARD', 'OTHER'];
+const BLOCKING = ['CONFLICTING_IDS', 'MISSING_USN', 'INVALID_USN', 'UNKNOWN_USN', 'UNMATCHED_LOW_CONFIDENCE', 'NOT_MATCHED_YET', 'MISSING_POINTS', 'INVALID_POINTS', 'DUPLICATE_ROW', 'POSSIBLE_DUPLICATE_AWARD', 'OTHER'];
 const issueTone = (code) => (BLOCKING.includes(code) ? 'err' : 'warn');
 /** What the Dean must do for each blocking issue (vtu-backend app/ocr/validation.py BLOCKING_ISSUES). */
 const RESOLVE = {
-  MISSING_USN: 'select the student (Edit)', INVALID_USN: 'select the student (Edit)', UNKNOWN_USN: 'select a registered student (Edit) or dismiss',
-  UNMATCHED_LOW_CONFIDENCE: 'select the student (Edit)', MISSING_POINTS: 'enter the points (Edit)', INVALID_POINTS: 'correct the points (Edit)',
-  DUPLICATE_ROW: 'dismiss or correct the other row of this student', POSSIBLE_DUPLICATE_AWARD: 'the student already has an award: dismiss, or use a correction request',
-  OTHER: 'edit or dismiss the record',
+  CONFLICTING_IDS: 'the two IDs are different students: select the right one (Edit)', MISSING_USN: 'select the student (Edit)', INVALID_USN: 'select the student (Edit)', UNKNOWN_USN: 'select a registered student (Edit) or reject',
+  UNMATCHED_LOW_CONFIDENCE: 'select the student (Edit)', NOT_MATCHED_YET: 're-check the list or select the student', MISSING_POINTS: 'enter the points (Edit)', INVALID_POINTS: 'correct the points (Edit)',
+  DUPLICATE_ROW: 'reject or correct the other row of this student', POSSIBLE_DUPLICATE_AWARD: 'the student already has an award: reject, or use a correction request',
+  OTHER: 'edit or reject the record',
 };
 // Why a record needs attention, grouped as the backend groups them (app/ocr/validation.py REASON_GROUPS).
 const REASONS = [
   { key: 'NOT_REGISTERED', label: 'Not a registered student', codes: ['UNKNOWN_USN'], help: 'The USN is well formed but no student record has it. Only registered students can be awarded.' },
+  { key: 'NOT_MATCHED_YET', label: 'Registered, not matched yet', codes: ['NOT_MATCHED_YET'], help: 'The student was added after this list was read. Re-check the list to match them.' },
   { key: 'INVALID_USN', label: 'Invalid USN format', codes: ['INVALID_USN'], help: 'The text read is not a USN in an approved format.' },
   { key: 'MISSING_USN', label: 'Missing USN', codes: ['MISSING_USN'], help: 'No USN was read on this row.' },
   { key: 'LOW_CONFIDENCE', label: 'Low OCR confidence', codes: ['LOW_CONFIDENCE', 'UNMATCHED_LOW_CONFIDENCE'], help: 'OCR was unsure of this row; a low-confidence USN is never matched automatically.' },
@@ -209,10 +216,8 @@ function SignedListUpload({ onStarted }) {
                 options={[{ value: 'UNSPECIFIED', label: 'Not specified' }, { value: 'EXISTING', label: 'Existing club' }, { value: 'MANUAL', label: 'Enter club name' }]} />
               {clubMode === 'EXISTING' && (
                 <Field label="Club record" className="max-w-md">
-                  <select className={INPUT} value={clubId} onChange={(e) => { setClubId(e.target.value); setError(''); }} disabled={locked}>
-                    <option value="">{clubs.loading && !clubs.data ? 'Loading clubs…' : 'Select a club…'}</option>
-                    {(clubs.data || []).map((c) => <option key={c.club_id} value={c.club_id}>{c.club_name} · #{c.club_id}</option>)}
-                  </select>
+                  <SearchSelect value={clubId} onChange={(v) => { setClubId(v); setError(''); }} disabled={locked} label="Club record"
+                    placeholder={clubs.loading && !clubs.data ? 'Loading clubs…' : 'Select a club…'} options={(clubs.data || []).map((c) => ({ value: c.club_id, label: c.club_name }))} />
                 </Field>
               )}
               {clubMode === 'MANUAL' && (
@@ -288,6 +293,16 @@ function BatchList({ selectedId, onOpen, reloadKey }) {
 
 // --- 3. one batch ---------------------------------------------------------------------------------------------------
 
+/** " · about 2 min left", from the pace of the pages read so far; '' until there is a pace to go by. */
+function timeLeft(batch, progress, now) {
+  const { pages_done: done, pages_total: total, updated_at: at } = progress;
+  if (!done || !total || done >= total) return done && done >= total ? ' · checking the rows' : '';
+  const perPage = (Date.parse(at) - Date.parse(batch.started_at)) / done;
+  const seconds = (perPage * (total - done) - (now - Date.parse(at))) / 1000;
+  if (!Number.isFinite(seconds)) return '';
+  return seconds < 10 ? ' · a few seconds left' : seconds < 90 ? ` · about ${Math.ceil(seconds / 10) * 10} s left` : ` · about ${Math.ceil(seconds / 60)} min left`;
+}
+
 /** QUEUED/PROCESSING: poll until terminal; offer the backend's stale-batch recovery. */
 function InFlight({ batch, poll, now, onChanged }) {
   const toast = useToast();
@@ -323,7 +338,7 @@ function InFlight({ batch, poll, now, onChanged }) {
       {progress && (
         <div className="mt-2">
           <div className="text-xs">
-            Page {progress.pages_done}{progress.pages_total ? ` of ${progress.pages_total}` : ''} read
+            Page {progress.pages_done}{progress.pages_total ? ` of ${progress.pages_total}` : ''} read{timeLeft(batch, progress, now)}
           </div>
           {progress.pages_total > 0 && (
             <ProgressBar className="mt-1" value={Math.min(100, (100 * progress.pages_done) / progress.pages_total)} label="Pages read" />
@@ -587,7 +602,7 @@ function EventVerification({ batch, onAcknowledged }) {
 }
 
 /** Everything OCR read outside the participant table, collapsed by default so it never dominates the review. */
-function ExtractedText({ batch }) {
+function ExtractedText({ batch, onAdd }) {
   const meta = batch.extracted_metadata || {};
   const lines = meta.title_lines || (meta.title_text ? [meta.title_text] : []);
   const unparsed = meta.unparsed_lines || [];
@@ -603,7 +618,7 @@ function ExtractedText({ batch }) {
           <div>
             <div className="mb-1 text-xs font-medium uppercase tracking-wide text-mute">Lines in the table area not read as participants</div>
             <ul className="max-h-64 space-y-1 overflow-auto text-xs">
-              {unparsed.map((u, i) => <li key={i}><span className="text-mute">p{u.page_number}:</span> <span className="break-words">{u.text}</span> <span className="text-mute">({u.reason})</span></li>)}
+              {unparsed.map((u, i) => <li key={i}><span className="text-mute">p{u.page_number}:</span> <span className="break-words">{u.text}</span> <span className="text-mute">({u.reason})</span>{u.added_record_id ? <span className="text-ok"> · added as #{u.added_record_id}</span> : onAdd && <button type="button" className="ml-1 font-medium text-primary-dark underline" onClick={() => onAdd({ index: i, page_number: u.page_number, text: u.text })}>Add as a row</button>}</li>)}
             </ul>
           </div>
         )}
@@ -624,6 +639,7 @@ function stepState(b) {
   if (IN_FLIGHT.includes(b.status)) return { current: 1 };
   if (b.status === 'FAILED') return { current: 1, failed: true };
   if (b.status === 'COMMITTED') return { current: 6 };
+  if (b.status === 'DISCARDED') return { current: 3, failed: true };
   if (b.event_acknowledgment_required || open) return { current: 3 };
   return { current: c.CONFIRMED ? 5 : 4 };
 }
@@ -641,7 +657,7 @@ function OcrSteps({ batch }) {
             <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] ring-1 ring-inset ${bad ? 'bg-err-soft text-err ring-err/30' : here ? 'bg-primary text-white ring-primary' : done ? 'bg-ok-soft ring-ok/30' : 'bg-white ring-line'}`}>
               {done ? <Check size={12} aria-hidden="true" /> : i + 1}
             </span>
-            <span>{t}{bad ? ' (failed)' : ''}{done ? <span className="sr-only"> (done)</span> : ''}</span>
+            <span>{t}{bad ? (batch.status === 'DISCARDED' ? ' (discarded)' : ' (failed)') : ''}{done ? <span className="sr-only"> (done)</span> : ''}</span>
           </li>
         );
       })}
@@ -669,10 +685,18 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
     const changed = !batch || next.status !== batch.status;
     setLive(next);
     if (changed) { setRecordsKey((k) => k + 1); onChanged(); }
+    if (inFlight && next.status === 'REVIEW') announceInTitle(`Ready: batch #${next.ocr_batch_id}`);
+    if (inFlight && next.status === 'FAILED') announceInTitle(`Failed: batch #${next.ocr_batch_id}`);
   };
   const poll = usePoll(({ signal }) => api.get(`/ocr/batches/${batchId}`, { signal }), {
-    key: batchId, active: inFlight, onData: update,
+    key: batchId, active: inFlight, onData: update, maxInterval: 5000,
   });
+  const [acknowledged, setAcknowledged] = useState([]);       // unusual points values the Dean has checked
+  const [adding, setAdding] = useState(null);                // null | {} | { line }
+  const [showPoints, setShowPoints] = useState(null);        // records table shows only this points value
+  const staged = !!batch && ['REVIEW', 'COMMITTED'].includes(batch.status);
+  const points = useApi(({ signal }) => api.get(`/ocr/batches/${batchId}/points-check`, { signal }), [batchId, recordsKey, batch?.status], { enabled: staged });
+  const discard = useDiscard(batch || { ocr_batch_id: batchId }, () => refreshAll());
   const doc = useApi(({ signal }) => api.get(`/documents/${batch.document_id}`, { signal }), [batch?.document_id], { enabled: showDoc && !!batch });
 
   if (!batch) {
@@ -715,14 +739,14 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
       'All awards are written in one transaction: if any record cannot be awarded, nothing is awarded.',
       'Open missing-from-list requests of these students for this event are marked Resolved.',
       'An existing active award is never replaced; such a record stops the commit instead.',
-      `Dismissed records (${counts.DISMISSED || 0}) are not awarded. A signed list can be committed only once.`,
+      `Rejected records (${counts.DISMISSED || 0}) are not awarded. A signed list can be committed only once; students registered later can still be awarded from it.`,
     ],
     confirmLabel: 'Commit awards',
     busyLabel: 'Committing…',
     run: async () => {
       setBusy('commit'); setActionError('');
       try {
-        const out = await api.post(`/ocr/batches/${batchId}/commit`);
+        const out = await api.post(`/ocr/batches/${batchId}/commit`, { acknowledged_points: unusual.map((g) => g.points) });
         setResult({ kind: 'commit', ...out });
         toast(`Batch #${batchId} committed: ${out.awards_created} award(s) created.`);
       } catch (err) {
@@ -751,9 +775,13 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
     },
   });
 
+  const unusual = (points.data || []).filter((g) => g.flags.length);
+  const unchecked = unusual.filter((g) => !acknowledged.includes(g.points));
   const ackBlock = review && batch.event_acknowledgment_required ? 'Acknowledge the event warning (with a reason) before confirming records or committing.' : null;
-  const commitBlock = !review ? null : ackBlock ? ackBlock : open ? `${open} record(s) still need a decision: confirm or dismiss every record first.`
-    : !counts.CONFIRMED ? 'No record is confirmed; there is nothing to award.' : null;
+  const commitBlock = !review ? null : ackBlock ? ackBlock : open ? `${open} record(s) still need a decision: confirm or reject every record first.`
+    : !counts.CONFIRMED ? 'No record is confirmed; there is nothing to award.'
+    : !points.data ? 'Checking the points…'
+    : unchecked.length ? `Points check: tick ${unchecked.map((g) => formatPoints(g.points)).join(', ')} if right, or correct the rows.` : null;
 
   return (
     <Card title={`Batch #${batch.ocr_batch_id} · ${batch.file_name}`}>
@@ -764,10 +792,21 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
         <div className="flex w-full flex-wrap gap-1.5 sm:ml-auto sm:w-auto">
           <button type="button" className={GHOST_SM} onClick={() => setShowDoc(!showDoc)}>{showDoc ? 'Hide signed list' : 'Show signed list'}</button>
           {review && <button type="button" className={GHOST_SM} disabled={!!busy} onClick={rerun}>Run OCR again</button>}
+          {review && <button type="button" className={GHOST_SM} disabled={!!busy} onClick={() => setAdding({})}>Add a missed row</button>}
+          {review && <button type="button" className={GHOST_SM} disabled={!!busy} onClick={discard}>Discard…</button>}
           <button type="button" className={GHOST_SM} onClick={() => onOpen(null)}>Close</button>
         </div>
       </div>
       <OcrSteps batch={batch} />
+      {batch.status === 'DISCARDED' && (
+        <Notice tone="warn" className="mb-4" title="This batch was discarded; nothing was awarded">
+          {batch.extracted_metadata?.discarded && <>By {batch.extracted_metadata.discarded.by} on {formatDateTime(batch.extracted_metadata.discarded.at)}. Reason: {batch.extracted_metadata.discarded.reason}</>}
+        </Notice>
+      )}
+      <AttachEvent batch={batch} onDone={() => refreshAll()} />
+      <RecheckNotice batch={batch} onDone={() => refreshAll()} />
+      <LateAwards batch={batch} reloadKey={recordsKey} onDone={() => refreshAll()} />
+      {review && <AddRow batch={batch} line={adding?.line} open={!!adding} onClose={() => setAdding(null)} onDone={() => refreshAll()} />}
 
       {batch.same_file_batches?.length > 0 && (
         <Notice tone="warn" className="mb-4" title="This file was uploaded before">
@@ -789,10 +828,12 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
               { label: 'Ready to confirm', value: counts.VALID || 0, hint: 'Open, no problem found', tone: 'ok' },
               { label: 'Need attention', value: counts.EXCEPTION || 0, hint: 'Open', tone: counts.EXCEPTION ? 'err' : 'ok' },
               { label: 'Confirmed', value: counts.CONFIRMED || 0, hint: 'Not yet awarded', tone: 'ok' },
-              { label: 'Dismissed', value: counts.DISMISSED || 0, hint: 'Not awarded' },
+              { label: 'Rejected', value: counts.DISMISSED || 0, hint: 'Not awarded' },
             ]} />
           </div>
           <EventVerification batch={batch} onAcknowledged={() => refreshAll()} />
+          {staged && <PointsCheck check={points.data} error={points.error} onRetry={points.reload} review={review} acknowledged={acknowledged} setAcknowledged={setAcknowledged}
+            onShow={(p) => { setShowPoints(p); document.getElementById('ocr-records')?.scrollIntoView({ behavior: 'smooth' }); }} />}
           {Object.values(batch.reason_counts || {}).some(Boolean) && (
             <div className="mb-4 flex flex-wrap items-center gap-1.5 text-xs" role="group" aria-label="Validation issues">
               <span className="w-full text-sm font-semibold text-ink sm:w-auto sm:mr-1">Validation issues</span>
@@ -815,7 +856,7 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
           <div className="font-medium text-ok">Committed: {result.awards_created} official award(s) created.</div>
           <div>Ledger awards: {result.ledger_ids.map((id) => `#${id}`).join(', ') || '—'}</div>
           <div>Missing-from-list requests resolved: {result.requests_resolved}{result.requests_resolved ? ` (#${result.resolved_request_ids.join(', #')})` : ''}</div>
-          <div className="text-xs">{result.records_confirmed} confirmed record(s) awarded · {result.records_dismissed} dismissed record(s) not awarded.</div>
+          <div className="text-xs">{result.records_confirmed} confirmed record(s) awarded · {result.records_dismissed} rejected record(s) not awarded.</div>
         </div>
       )}
       {actionError && <p className="text-sm text-err mb-3" role="alert">{actionError}</p>}
@@ -823,8 +864,8 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
       {!inFlight && (
         <div className={showDoc ? 'grid xl:grid-cols-5 gap-4' : ''}>
           <div className={showDoc ? 'xl:col-span-3 min-w-0' : ''}>
-            {batch.status !== 'FAILED' && <RecordTable batch={batch} reloadKey={recordsKey} onActed={refreshAll} compact={showDoc} />}
-            {batch.status !== 'FAILED' && <ExtractedText batch={batch} />}
+            {batch.status !== 'FAILED' && <RecordTable batch={batch} reloadKey={recordsKey} onActed={refreshAll} compact={showDoc} points={showPoints} clearPoints={() => setShowPoints(null)} />}
+            {batch.status !== 'FAILED' && <ExtractedText batch={batch} onAdd={review ? (line) => setAdding({ line }) : null} />}
             {['REVIEW', 'COMMITTED'].includes(batch.status) && <RosterCheck batch={batch} reloadKey={recordsKey} />}
           </div>
           {showDoc && (
@@ -839,7 +880,7 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
 
       {review && (
         <div className="sticky bottom-0 -mx-5 -mb-5 mt-4 flex flex-wrap items-center gap-2 rounded-b-xl border-t border-line bg-white/95 px-5 py-3 backdrop-blur sm:-mx-6 sm:px-6">
-          <button type="button" className={GHOST} disabled={!!busy || !counts.VALID || !!ackBlock} title={ackBlock || undefined} onClick={confirmValid}>
+          <button type="button" className={GHOST} disabled={!!busy || !counts.VALID || !!ackBlock || !batch.event_id} title={ackBlock || (!batch.event_id ? "Attach the event of this list first." : undefined)} onClick={confirmValid}>
             {busy === 'confirm-valid' ? 'Confirming…' : `Confirm all ready (${counts.VALID || 0})`}
           </button>
           <button type="button" className={`${BTN} inline-flex items-center gap-1`} disabled={!!busy || !!commitBlock} onClick={commit}>
@@ -848,7 +889,7 @@ function BatchDetail({ batchId, onChanged, onOpen }) {
           <span className={`text-sm ${commitBlock ? 'text-warn' : 'text-ok'}`}>{commitBlock || `Ready: ${counts.CONFIRMED} confirmed record(s) will be awarded.`}</span>
         </div>
       )}
-      {batch.status === 'COMMITTED' && <p className="text-sm text-mute mt-3">This batch is committed. Its records are kept as reviewed and can no longer change.</p>}
+      {batch.status === 'COMMITTED' && <p className="text-sm text-mute mt-3">This batch is committed. Its records are kept as reviewed and can no longer change; a wrong award can be revoked below or on the student’s page.</p>}
     </Card>
   );
 }
@@ -860,7 +901,7 @@ const editForm = (r) => ({ matched_student_usn: r.matched_student_usn || '', ext
 /** Labels for the backend's bulk-preview reason groups (services/ocr.py bulk_preview), in display order. */
 const BULK_GROUPS = [
   ...REASONS.map((g) => [g.key, g.label]),
-  ['ALREADY_CONFIRMED', 'Already confirmed'], ['DISMISSED', 'Dismissed'], ['BATCH_BLOCKED', 'Batch cannot be confirmed yet'], ['NOT_IN_BATCH', 'Not in this batch'],
+  ['ALREADY_CONFIRMED', 'Already confirmed'], ['DISMISSED', 'Rejected'], ['BATCH_BLOCKED', 'Batch cannot be confirmed yet'], ['NOT_IN_BATCH', 'Not in this batch'],
 ];
 const bulkGroupLabel = (key) => (BULK_GROUPS.find(([k]) => k === key) || [key, statusLabel(key)])[1];
 
@@ -884,10 +925,10 @@ const bulkHint = (r, batchBlocked) => {
 
 /** The preview's categories of records that will not be confirmed, in the order they are shown. */
 const EXCLUDED_CATEGORIES = [
-  ['IDENTITY', 'Identity resolution required', 'Select the student (Edit) or dismiss the record. This cannot be overridden.'],
-  ['INTEGRITY', 'Integrity correction required', 'Correct the points or resolve the duplicate (Edit or dismiss). This cannot be overridden.'],
+  ['IDENTITY', 'Identity resolution required', 'Select the student (Edit) or reject the record. This cannot be overridden.'],
+  ['INTEGRITY', 'Integrity correction required', 'Correct the points or resolve the duplicate (Edit or reject). This cannot be overridden.'],
   ['PAUSED', 'Paused: event acknowledgement pending', 'Acknowledge the batch event warning first.'],
-  ['UNAVAILABLE', 'Already decided or unavailable', 'Already confirmed or dismissed, or not in this batch.'],
+  ['UNAVAILABLE', 'Already decided or unavailable', 'Already confirmed or rejected, or not in this batch.'],
 ];
 
 const recordLabel = (r) => `#${r.ocr_record_id} · p${r.page_number}${r.row_number != null ? ` r${r.row_number}` : ''}`;
@@ -961,9 +1002,13 @@ function BulkPreview({ p }) {
   );
 }
 
-function RecordTable({ batch, reloadKey, onActed, compact = false }) {
+function RecordTable({ batch, reloadKey, onActed, compact = false, points = null, clearPoints }) {
   const toast = useToast();
   const confirm = useConfirm();
+  const reject = useReject();
+  const [panel, setPanel] = useState(null);              // record ids open in the one-by-one review
+  const [source, setSource] = useState(null);            // record whose place on the list is shown
+  const revoke = useRevokeAward(() => onActed());
   const batchId = batch.ocr_batch_id;
   const review = batch.status === 'REVIEW';
   const batchBlocked = !batch.event_id || batch.event_acknowledgment_required;
@@ -1011,13 +1056,19 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
     }
   };
   const comment = (id) => ({ comment: (comments[id] || '').trim() || null });
-  const filtered = (data || []).filter((r) => !reason || r.issues.some((c) => reasonOf(c) === reason));
-  const paged = usePaged(filtered, `${batchId}|${filter}|${reason}`, 50);
+  // while a new filter is loading, `data` still holds the previous rows: filter them here too, so that no bulk action
+  // can ever reach a row outside the chosen filter
+  const filtered = (data || []).filter((r) => (!filter || r.validation_status === filter) && (!reason || r.issues.some((c) => reasonOf(c) === reason))
+    && (points == null || (r.validation_status !== 'DISMISSED' && Number(r.extracted_points) === Number(points) && r.extracted_points != null)));
+  const openIds = filtered.filter((r) => OPEN.includes(r.validation_status)).map((r) => r.ocr_record_id);
+  const decidedIds = filtered.filter((r) => !OPEN.includes(r.validation_status)).map((r) => r.ocr_record_id);
+  const narrowed = !!(filter || reason || points != null);
+  const paged = usePaged(filtered, `${batchId}|${filter}|${reason}|${points}`, 50);
   const shownIds = paged.shown.map((r) => r.ocr_record_id).join(',');
 
   // The selection only ever refers to records on the current page: changing page, page size, filters or batch clears
   // it, and after every reload records that left the page or can no longer be selected are dropped (and said so).
-  useEffect(() => { setSelected(new Set()); setPruned(0); setBulkResult(null); }, [batchId, filter, reason, paged.page, paged.size, review]);
+  useEffect(() => { setSelected(new Set()); setPruned(0); setBulkResult(null); }, [batchId, filter, reason, points, paged.page, paged.size, review]);
   useEffect(() => {
     setSelected((prev) => {
       if (!prev.size) return prev;
@@ -1093,6 +1144,32 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
       },
     });
   };
+
+  /** Reject one record, or many with one reason (all or nothing). */
+  const rejectOne = (r) => reject({
+    title: `Reject record #${r.ocr_record_id}?`, issues: r.issues,
+    body: `${r.matched_student_name || r.extracted_name || r.extracted_usn || 'This row'} will not be awarded. You can reopen the record until the batch is committed.`,
+    run: (body) => act(r, 'dismiss', body),
+  });
+  const changeMany = async (path, body, done) => {
+    setBulkBusy('change'); setBulkResult(null);
+    try {
+      const out = await api.post(`/ocr/batches/${batchId}/${path}`, body);
+      setBulkResult({ tone: 'ok', message: done(out.records_changed) });
+      setSelected(new Set());
+    } catch (err) { setBulkResult({ tone: 'err', message: err.message }); toast(err); } finally { setBulkBusy(''); onActed(); }
+  };
+  const rejectMany = (ids) => reject({
+    title: `Reject ${ids.length} record(s)?`, issues: reason === 'NOT_REGISTERED' ? ['UNKNOWN_USN'] : reason === 'DUPLICATE' ? ['DUPLICATE_ROW'] : [],
+    body: 'One reason is saved for all of them. None will be awarded; you can reopen them until the batch is committed.',
+    details: reason === 'NOT_REGISTERED' ? ['If a student is registered after the commit, their row can still be awarded from this list.'] : undefined,
+    confirmLabel: `Reject ${ids.length}`,
+    run: (body) => changeMany('bulk-dismiss', { record_ids: ids, ...body }, (n) => `${n} record(s) rejected.`),
+  });
+  const reopenMany = (ids) => confirm({
+    title: `Reopen ${ids.length} record(s)?`, body: 'Their decisions are undone and each record is checked again.', confirmLabel: `Reopen ${ids.length}`, busyLabel: 'Reopening…',
+    run: () => changeMany('bulk-reopen', { record_ids: ids }, (n) => `${n} record(s) reopened.`),
+  });
 
   /** The batch event acknowledgement, reachable from the toolbar: the warning, the tagged event and a required reason.
    *  On success the batch and its records are reloaded, so the buttons follow the backend's new state. */
@@ -1182,10 +1259,13 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
   };
   const readCell = (r) => (
     <div className="min-w-[8rem]">
-      <div className="font-mono text-xs">{r.extracted_usn || <span className="text-mute">no USN read</span>}</div>
+      <div className="font-mono text-xs">{r.extracted_usn || <span className="text-mute">{r.raw_extraction?.added_by ? 'added by the Dean' : 'no USN read'}</span>}</div>
+      {r.raw_extraction?.alt_id && <div className="font-mono text-xs text-mute" title="Second ID on the row">{r.raw_extraction.alt_id}</div>}
+      {editedNote(r) && <div className="text-xs text-warn">{editedNote(r)}</div>}
+      {!r.raw_extraction?.added_by && <button type="button" className="text-xs font-medium text-primary-dark underline" onClick={() => setSource(r)}>Show on the list</button>}
       <details className="text-xs text-mute">
-        <summary className="cursor-pointer">Raw OCR</summary>
-        <pre className="whitespace-pre-wrap break-all max-w-[16rem]">{JSON.stringify(r.raw_extraction, null, 1)}</pre>
+        <summary className="cursor-pointer">What OCR read</summary>
+        <div className="mt-1 max-w-[18rem]"><ReadDetails record={r} /></div>
       </details>
     </div>
   );
@@ -1199,7 +1279,23 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
         <div className="text-xs text-mute">{r.matched_student_name}</div>
         {r.matched_student_department && <div className="text-xs text-mute" title={r.matched_student_department_name || undefined}>Dept. {r.matched_student_department}</div>}
       </div>
-    ) : <span className="text-xs text-err">Not matched</span>;
+    ) : (
+      <div className="min-w-[9rem]">
+        <span className="text-xs text-err">Not matched</span>
+        {OPEN.includes(r.validation_status) && r.suggested_students?.length > 0 && (
+          <div className="mt-1 space-y-1">
+            <div className="text-[11px] text-mute">Did the list mean:</div>
+            {r.suggested_students.map((s) => (
+              <button key={s.usn} type="button" disabled={acting === id} title={review ? 'Compare with the scanned row, then confirm' : undefined}
+                className="block w-full rounded border border-line px-2 py-1 text-left hover:bg-primary-tint disabled:opacity-50"
+                onClick={() => setPanel([id])}>
+                <span className="block font-mono text-xs text-ink">{s.matches}</span><span className="block text-[11px] text-mute">{s.name} · {s.why}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   };
   const nameCell = (r) => (edits[r.ocr_record_id]
     ? <input className={`${INPUT} sm:w-36`} value={edits[r.ocr_record_id].extracted_name} maxLength={150} onChange={(e) => setEdit(r.ocr_record_id, 'extracted_name', e.target.value)} aria-label="Name" />
@@ -1225,6 +1321,13 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
               </li>
             ))}
           </ul>
+        )}
+        <Decision d={r.decision} />
+        {r.award && (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+            <span>Award #{r.award.ledger_id}</span><Badge s={r.award.status} />
+            {r.award.status === 'ACTIVE' && <button type="button" className="font-medium text-primary-dark underline" onClick={() => revoke({ ...r.award, event_name: batch.event_name, student: `${r.matched_student_name} (${r.matched_student_usn})` })}>Revoke…</button>}
+          </div>
         )}
       </div>
     );
@@ -1252,10 +1355,12 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
                   ) : r.confirm_mode !== 'BLOCKED' && (
                     <button type="button" className={BTN_SM} disabled={acting === id || batchBlocked} title={batchBlocked ? pausedWhy : undefined} onClick={() => act(r, 'confirm', comment(id))}>Confirm</button>
                   )}
-                  <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => act(r, 'dismiss', comment(id))}>Dismiss</button>
+                  {(r.confirm_mode !== 'NORMAL' || r.suggested_students?.length > 0) && r.has_evidence && <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => setPanel([id])}>Check against scan</button>}
+                  <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => rejectOne(r)}>Reject</button>
                   <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => setEdits((x) => ({ ...x, [id]: editForm(r) }))}>Edit</button>
                 </>
               ) : <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => act(r, 'reopen', comment(id))}>Reopen</button>}
+              {r.validation_status === 'CONFIRMED' && <button type="button" className={GHOST_SM} disabled={acting === id} onClick={() => rejectOne(r)}>Reject</button>}
             </div>
             {isOpen && batchBlocked && r.confirm_mode !== 'BLOCKED' && <p className="mt-1 text-xs text-mute">{pausedWhy}</p>}
             {isOpen && r.confirm_mode === 'BLOCKED' && (
@@ -1269,7 +1374,9 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
   };
 
   return (
-    <div>
+    <div id="ocr-records" className="scroll-mt-24">
+      {panel && <OneByOne batchId={batchId} ids={panel} reloadKey={reloadKey} blocked={batchBlocked ? pausedWhy : ''} onActed={onActed} onClose={() => setPanel(null)} />}
+      <SourceDrawer record={source} onClose={() => setSource(null)} />
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <h3 className="mr-2 text-sm font-semibold text-ink">Participant records</h3>
         <select className={`${INPUT_AUTO} w-full sm:w-44`} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Record status">
@@ -1280,7 +1387,15 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
           <option value="">Any reason</option>
           {REASONS.map((g) => <option key={g.key} value={g.key}>{g.label}</option>)}
         </select>
+        {points != null && <button type="button" className={GHOST_SM} onClick={clearPoints}>Only {formatPoints(points)} points ✕</button>}
         {loading && data && <span className="text-xs text-mute" role="status">Refreshing…</span>}
+        {review && data && (
+          <div className="flex w-full flex-wrap gap-1.5 sm:ml-auto sm:w-auto">
+            {narrowed && openIds.length > 0 && <button type="button" className={GHOST_SM} disabled={!!bulkBusy || loading} onClick={() => rejectMany(openIds)}>Reject all {openIds.length} shown by this filter…</button>}
+            {narrowed && decidedIds.length > 0 && !openIds.length && <button type="button" className={GHOST_SM} disabled={!!bulkBusy || loading} onClick={() => reopenMany(decidedIds)}>Reopen all {decidedIds.length} shown by this filter…</button>}
+            {openIds.length > 0 && <button type="button" className={BTN_SM} disabled={loading} onClick={() => setPanel(openIds)}>Review one by one ({openIds.length})</button>}
+          </div>
+        )}
       </div>
       {review && (
         <p className="mb-3 text-xs text-mute">
@@ -1327,6 +1442,7 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
                   <button type="button" className={`${BTN_SM} flex-1 sm:flex-none`} disabled={!!bulkBusy} onClick={reviewSelected}>
                     {bulkBusy === 'preview' ? 'Checking…' : bulkBusy === 'confirm' ? 'Confirming…' : 'Review and confirm selected'}
                   </button>
+                  <button type="button" className={GHOST_SM} disabled={!!bulkBusy} onClick={() => rejectMany(chosen.map((r) => r.ocr_record_id))}>Reject selected…</button>
                   <button type="button" className={GHOST_SM} disabled={!!bulkBusy} onClick={clear}>Clear</button>
                 </div>
               </>
@@ -1359,7 +1475,7 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
               where it would need sideways scrolling to reach the actions). */}
           <div className={compact ? 'hidden' : 'hidden 2xl:block'}>
             <Table cols={[...(review ? [{ label: <span className="sr-only">Select</span>, key: 'sel' }] : []), 'Record', 'OCR read', 'Matched student', 'Name on list', 'Points', 'Confidence', 'Status / reasons', ...(review ? ['Review'] : [])]}
-              empty={filter || reason ? 'No records match these filters.' : 'This batch has no records.'}
+              empty={narrowed ? 'No records match these filters.' : 'This batch has no records.'}
               rows={paged.shown.map((r) => row(r.ocr_record_id, [
                 ...(review ? [selectBox(r)] : []),
                 <span className="whitespace-nowrap">#{r.ocr_record_id}<div className="text-xs text-mute">p{r.page_number}{r.row_number != null && ` · r${r.row_number}`}</div></span>,
@@ -1369,7 +1485,7 @@ function RecordTable({ batch, reloadKey, onActed, compact = false }) {
           </div>
           {/* Everywhere else: one compact card per record, review actions always visible. */}
           <ul className={`grid gap-3 xl:grid-cols-2 ${compact ? '' : '2xl:hidden'}`}>
-            {paged.shown.length === 0 && <li className="py-8 text-center text-sm text-mute xl:col-span-2">{filter || reason ? 'No records match these filters.' : 'This batch has no records.'}</li>}
+            {paged.shown.length === 0 && <li className="py-8 text-center text-sm text-mute xl:col-span-2">{narrowed ? 'No records match these filters.' : 'This batch has no records.'}</li>}
             {paged.shown.map((r) => (
               <li key={r.ocr_record_id} className={`rounded-xl border p-3 ${selected.has(r.ocr_record_id) ? 'border-primary/40 bg-primary-tint/50' : 'border-line'} ${r.validation_status === 'DISMISSED' ? 'text-mute' : ''}`}>
                 <div className="flex items-start gap-3">

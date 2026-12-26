@@ -26,6 +26,7 @@ class ExtractedRow:
     points: str | None
     confidence: float | None                  # lowest confidence of the text the USN/NAME/POINTS were read from, 0..1
     raw: dict = field(default_factory=dict)   # engine output for this row (text, cells, boxes)
+    alt_id: str | None = None                 # a second student ID on the same row (USN and admission number), as read
     structure_issue: str | None = None        # set when the row did not have the expected USN / NAME / POINTS shape
 
 

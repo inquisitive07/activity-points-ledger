@@ -21,7 +21,7 @@ from app.models import student_point_summary
 ROOT = Path(__file__).resolve().parent.parent
 
 SPEC_ATTRIBUTE_COUNTS = {
-    "department": 2, "student": 8, "user_account": 9, "point_requirement": 2, "club": 3, "event": 13,
+    "department": 2, "student": 9, "user_account": 9, "point_requirement": 2, "club": 3, "event": 13,
     "document": 11, "ocr_batch": 12, "ocr_record": 12, "point_request": 18, "point_request_document": 3,
     "point_ledger": 12, "point_ledger_document": 4, "audit_log": 9,
 }
@@ -45,6 +45,9 @@ def split_top_level(body: str) -> list[str]:
     return items
 
 
+CIRCULAR_FK = "CONSTRAINT fk_point_request_correction_of_ledger_id_point_ledger "      # stays a separate statement
+
+
 def fold_alter(out: dict, s: str) -> bool:
     """Apply a later migration's ALTER TABLE to the folded CREATE TABLE items, as if the table had been created with
     it. Only the forms the migrations use are understood; anything else stays a separate statement (and fails the
@@ -60,6 +63,12 @@ def fold_alter(out: dict, s: str) -> bool:
         items[items.index(col)] = col.replace(" NOT NULL", "")
     elif (check := re.match(r"ADD CONSTRAINT (\w+) CHECK (.*)$", change)):
         items.append(f"CONSTRAINT {check.group(1)} CHECK {check.group(2)}")
+    elif (drop := re.match(r"DROP CONSTRAINT (\w+)$", change)):
+        [old] = [i for i in items if i.startswith(f"CONSTRAINT {drop.group(1)} ")]
+        items.remove(old)
+    elif (added := re.match(r"ADD (CONSTRAINT \w+ (?:UNIQUE|FOREIGN KEY) ?\(.*)$", change)) \
+            and not added.group(1).startswith(CIRCULAR_FK):
+        items.append(added.group(1))
     else:
         return False
     items.sort()
@@ -109,7 +118,7 @@ def migration_ddl(sql: str) -> list[str]:
 def test_exactly_14_tables_with_the_specified_attributes():
     counts = {name: len(table.columns) for name, table in Base.metadata.tables.items()}
     assert counts == SPEC_ATTRIBUTE_COUNTS
-    assert sum(counts.values()) == 118
+    assert sum(counts.values()) == 119
 
 
 def test_view_is_not_registered_as_a_table():

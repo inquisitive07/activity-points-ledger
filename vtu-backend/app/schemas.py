@@ -31,7 +31,9 @@ class TokenOut(BaseModel):
 
 
 class StudentSummaryOut(BaseModel):
-    usn: str
+    usn: str                                  # the official USN, or the admission number until VTU issues one
+    admission_number: str | None = None
+    admission_year: int | None = None
     name: str
     department_code: str
     entry_type: str
@@ -56,6 +58,12 @@ class LedgerRowOut(BaseModel):
 
 class StudentDetailOut(StudentSummaryOut):
     ledger: list[LedgerRowOut]
+
+
+class AssignUsnIn(BaseModel):
+    """The official VTU USN of a student registered under an admission number."""
+    model_config = ConfigDict(extra="forbid")
+    new_usn: str = Field(min_length=1, max_length=20)
 
 
 class StudentStatusIn(BaseModel):
@@ -383,6 +391,7 @@ class OcrBatchOut(BaseModel):
     event_check_live: dict | None = None  # single-batch GET of a batch processed before report v2: the event/club
                                           # report recomputed from its stored OCR text (display only; changes nothing)
     same_file_batches: list[dict] | None = None  # single-batch GET: other batches of a document with the same SHA-256
+    rematch_count: int = 0                # open rows a re-check would match now (GET /ocr/batches/{id} only)
 
 
 class OcrIssueOut(BaseModel):
@@ -409,7 +418,11 @@ class OcrRecordOut(BaseModel):
     issues: list[str]                     # issue codes derived from validation_message, e.g. UNKNOWN_USN
     issue_details: list[OcrIssueOut]      # the same issues, each with its exact reason
     confirm_mode: str = "NORMAL"          # NORMAL | OVERRIDE (warnings only) | BLOCKED (resolve first) | DECIDED
+    suggested_students: list[dict] = []   # {usn, admission_number, name, read, matches}: possible misreadings, never chosen
     blocking_issues: list[str] = []       # the issues that prevent confirmation, even with an override
+    has_evidence: bool = False            # the row's place on the page is stored (GET /ocr/records/{id}/image)
+    award: dict | None = None             # committed batches: {ledger_id, status, points_awarded} the record became
+    decision: dict | None = None          # CONFIRMED/DISMISSED: {by, at, reason, comment, how}, from the audit log
 
 
 class OcrRecordPatch(BaseModel):
@@ -447,6 +460,88 @@ class OcrReviewIn(BaseModel):
     @classmethod
     def strip(cls, v):
         return _clean(v)
+
+
+DismissReason = Literal["NOT_A_PARTICIPANT", "NOT_REGISTERED", "DUPLICATE", "NOT_ELIGIBLE", "WRONG_DETAILS", "OTHER"]
+
+
+class _Commented(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    comment: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("comment", "reason", mode="before", check_fields=False)
+    @classmethod
+    def strip(cls, v):
+        return _clean(v)
+
+
+class OcrDismissIn(_Commented):
+    """Why a record is rejected; OTHER needs a comment."""
+    reason: DismissReason
+
+    @model_validator(mode="after")
+    def explained(self):
+        if self.reason == "OTHER" and not self.comment:
+            raise ValueError("Say why the record is rejected (comment)")
+        return self
+
+
+class OcrAcceptIn(_Commented):
+    """Select the student (optional if already matched) and confirm. comment: the typed reason, needed only for
+    warnings that checking the scanned row cannot settle."""
+    matched_student_usn: str | None = Field(default=None, max_length=20)
+
+
+class _RecordIds(_Commented):
+    record_ids: list[int] = Field(min_length=1, max_length=5000)
+
+    @field_validator("record_ids")
+    @classmethod
+    def unique(cls, v):
+        return list(dict.fromkeys(v))
+
+
+class OcrBulkDismissIn(OcrDismissIn, _RecordIds):
+    pass
+
+
+class OcrBulkReopenIn(_RecordIds):
+    pass
+
+
+class OcrAddRecordIn(_Commented):
+    """A participant OCR missed: typed in, or taken from skipped line `line_index` of extracted_metadata.unparsed_lines."""
+    matched_student_usn: str = Field(min_length=1, max_length=20)
+    extracted_points: Points
+    page_number: int = Field(default=1, ge=1)
+    line_index: int | None = Field(default=None, ge=0)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class OcrAttachEventIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_id: int
+
+
+class ReasonIn(_Commented):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class OcrCommitIn(BaseModel):
+    """The unusual points values the Dean has checked (GET /ocr/batches/{id}/points-check), exactly as they are now."""
+    model_config = ConfigDict(extra="forbid")
+    acknowledged_points: list[Decimal] = Field(default_factory=list, max_length=500)
+
+
+class OcrLateAwardIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    record_ids: list[int] = Field(min_length=1, max_length=500)
+    reason: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("record_ids")
+    @classmethod
+    def unique(cls, v):
+        return list(dict.fromkeys(v))
 
 
 class OcrAcknowledgeIn(BaseModel):
@@ -520,6 +615,57 @@ class OcrBulkConfirmOut(BaseModel):
     batch: OcrBatchOut
     records_confirmed: int
     confirmed_record_ids: list[int]
+
+
+class OcrBulkChangeOut(BaseModel):
+    """Result of rejecting or reopening many records."""
+    batch: OcrBatchOut
+    records_changed: int
+
+
+class OcrRecheckOut(BaseModel):
+    batch: OcrBatchOut
+    records_matched: int          # rows that now have a student
+    records_now_ready: int        # of all open rows, those that became ready to confirm
+
+
+class OcrPointsValueOut(BaseModel):
+    points: Decimal
+    count: int
+    flags: list[str]              # ODD_READING | RARE | ABOVE_STANDARD
+    record_ids: list[int]
+    read_as: list[str]            # the odd texts, e.g. ["059"]
+
+
+class OcrLateRowOut(BaseModel):
+    """A rejected row of a committed list whose student is registered now."""
+    ocr_record_id: int
+    page_number: int
+    row_number: int | None
+    extracted_usn: str | None
+    extracted_name: str | None
+    extracted_points: Decimal | None
+    student_usn: str
+    student_name: str
+    issues: list[str]
+    issue_details: list[OcrIssueOut]
+    confirm_mode: str             # NORMAL | OVERRIDE (needs a typed reason) | BLOCKED
+    has_evidence: bool
+
+
+class OcrLateAwardOut(BaseModel):
+    awards_created: int
+    ledger_ids: list[int]
+    requests_resolved: int
+    resolved_request_ids: list[int]
+
+
+class AwardRevokedOut(BaseModel):
+    ledger_id: int
+    usn: str
+    event_id: int
+    points_awarded: Decimal
+    status: str
 
 
 class OcrCommitOut(BaseModel):
@@ -631,6 +777,7 @@ class ImportRowOut(BaseModel):
     action: str                            # see student_import.ACTIONS; only NEW rows are imported
     problems: list[ImportIssueOut]
     warnings: list[ImportIssueOut]
+    admission_number: str | None = None
     differences: list[str]                 # fields that differ from the registered student (never overwritten)
 
 

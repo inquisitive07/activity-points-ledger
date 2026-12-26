@@ -137,9 +137,9 @@ def _store(db, batch_id: int, doc: Document, extraction: Extraction, engine: str
         points, _ = parse_points(row.points)            # an unreadable value stays NULL; raw text keeps what was read
         record = OcrRecord(
             ocr_batch_id=batch_id, page_number=row.page_number, row_number=row.row_number,
-            extracted_usn=_clip(row.usn, 20), matched_student_usn=auto_match(db, row.usn, confidence),
+            extracted_usn=_clip(row.usn, 20), matched_student_usn=auto_match(db, row.usn, confidence, row.alt_id),
             extracted_name=_clip(row.name, 150), extracted_points=points, confidence_score=confidence,
-            raw_extraction={**row.raw, "usn": row.usn, "name": row.name, "points": row.points,
+            raw_extraction={**row.raw, **({"alt_id": row.alt_id} if row.alt_id else {}), "usn": row.usn, "name": row.name, "points": row.points,
                             "confidence": row.confidence, "structure_issue": row.structure_issue},
             validation_status=ValidationStatus.EXCEPTION)
         db.add(record)

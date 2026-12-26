@@ -24,16 +24,16 @@ export function PointsProgress({ summary, compact = false }) {
 
 /**
  * Ledger history including SUPERSEDED and REVOKED rows (muted, points struck through) with the supersession links.
- * `showIds` adds the award number column (Dean/HOD views).
+ * `action(row)` adds a last column. `showIds` adds the award number column (Dean/HOD views).
  */
-export function LedgerTable({ ledger = [], showIds = false, empty = 'No official awards yet. Points appear here once the Dean approves them.' }) {
+export function LedgerTable({ ledger = [], showIds = false, action, empty = 'No official awards yet. Points appear here once the Dean approves them.' }) {
   const supersededBy = Object.fromEntries(ledger.filter((l) => l.supersedes_ledger_id != null).map((l) => [l.supersedes_ledger_id, l.ledger_id]));
   const inactive = (l) => l.status !== 'ACTIVE';
   const note = (l) => (l.status === 'SUPERSEDED' && supersededBy[l.ledger_id] ? `Replaced by award #${supersededBy[l.ledger_id]}`
     : l.supersedes_ledger_id != null ? `Corrects award #${l.supersedes_ledger_id}`
     : l.status === 'REVOKED' ? 'Revoked; not counted' : '');
   return (
-    <Table cols={[...(showIds ? ['Award'] : []), 'Event', 'Points', { label: 'Awarded', className: 'hidden sm:table-cell' }, { label: 'Source', className: 'hidden md:table-cell' }, 'Status']} empty={empty}
+    <Table cols={[...(showIds ? ['Award'] : []), 'Event', 'Points', { label: 'Awarded', className: 'hidden sm:table-cell' }, { label: 'Source', className: 'hidden md:table-cell' }, 'Status', ...(action ? [{ label: <span className="sr-only">Actions</span>, key: 'act' }] : [])]} empty={empty}
       rows={ledger.map((l) => row(l.ledger_id, [
         ...(showIds ? [`#${l.ledger_id}`] : []),
         l.event_name || '—',
@@ -41,6 +41,7 @@ export function LedgerTable({ ledger = [], showIds = false, empty = 'No official
         <span className="whitespace-nowrap">{formatDate(l.award_date)}</span>,
         statusLabel(l.source_type),
         <div><Badge s={l.status} />{note(l) && <div className="mt-1 text-xs text-mute">{note(l)}</div>}</div>,
+        ...(action ? [action(l)] : []),
       ], inactive(l) ? 'text-mute' : ''))} />
   );
 }

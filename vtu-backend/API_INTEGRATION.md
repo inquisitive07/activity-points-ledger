@@ -25,7 +25,7 @@ interactive OpenAPI reference is at `http://localhost:8001/docs` (JSON at `/open
 ## 2. Authentication
 
 ```
-POST /auth/login     {"email": "student@vtu.edu.in", "password": "vtu@123"}
+POST /auth/login     {"email": "student@vtu.edu.in", "password": "vtu@123"}     students: also a USN or admission number
 ```
 ```json
 {"access_token": "eyJhbGciOi...", "token_type": "bearer", "expires_in": 28800,
@@ -41,9 +41,7 @@ POST /auth/login     {"email": "student@vtu.edu.in", "password": "vtu@123"}
 - Login errors: 401 `Invalid email or password`, 403 disabled account, 429 after repeated failures.
 - Store the token in memory (or `sessionStorage`), not in a cookie.
 
-**Roles** are `STUDENT`, `CLUB_LEAD`, `HOD`, `DEAN` (the current mock uses `CLUB`; map it to `CLUB_LEAD`).
-`user.display_name` replaces the mock's `user.name`; `club_name`, `department_code` and `student_usn` replace
-`user.club`, `user.dept` and `user.usn`.
+**Roles** are `STUDENT`, `CLUB_LEAD`, `HOD`, `DEAN`.
 
 ## 3. Errors
 
@@ -64,8 +62,17 @@ Every error body is `{"detail": ...}`. `detail` is a human-readable string, exce
 | 415 | File type not PDF/JPEG/PNG, or contents do not match the declared type | `Only PDF, JPEG and PNG files are accepted` |
 | 422 | Invalid input (schema or business validation) | see above |
 | 429 | Too many failed logins | `Too many failed attempts. Try again in a few minutes.` |
+| 500 | Unexpected server error. Returned as JSON **with CORS headers** (`app/errors.py`), so the browser can read it; the reference is also in the API log | `The server had an unexpected problem (reference 3c63142ccbc6). Check the API logs.` |
 
 Show `detail` strings to the user; they are written for that. Never infer existence from a 404.
+
+A request that fails **without any status** (`fetch` rejects; the client reports status 0, "Cannot reach the server")
+means the API is down or the browser blocked a response from an origin missing in `CORS_ORIGINS`. It is never a
+server error, which always arrives as a real status.
+
+`GET /health` (no token) answers 200 `{"status": "ok", "database_revision", "expected_revision", "up_to_date": true}`
+only when the database answers **and** is migrated to the revision the code expects; otherwise 503
+`{"status": "schema_out_of_date", ...}` with a `detail` naming both revisions (apply `alembic upgrade head`).
 
 ## 4. Lists, filtering and pagination
 
@@ -89,13 +96,16 @@ Show `detail` strings to the user; they are written for that. Never infer existe
 
 ### Students and points
 ```
-GET  /students?q=           DEAN, HOD (department), STUDENT (self); q matches name or USN
-GET  /students/{usn}        summary + full ledger history (ACTIVE, SUPERSEDED, REVOKED rows)
+GET  /students?q=&department=&semester=&admission_year=&sort=   DEAN, HOD (department), STUDENT (self);
+                            q matches name, USN or admission number
+GET  /students/{usn}        USN or admission number; summary + full ledger history (ACTIVE, SUPERSEDED, REVOKED rows)
 POST /students/{usn}/status DEAN  {"student_status": "GRADUATED", "reason": "Completed the programme."}
+POST /students/{usn}/assign-usn DEAN  {"new_usn": "1RV25CS401"}: for a student registered under an admission number
+GET  /reports/students|requests|clubs?format=csv|xlsx   file download; see vtu-backend/README.md, "Reports"
 ```
 `GET /students/{usn}`:
 ```json
-{"usn": "1RV22CS001", "name": "Aarav Sharma", "department_code": "CS", "entry_type": "REGULAR",
+{"usn": "1RV22CS001", "admission_number": null, "admission_year": 2022, "name": "Aarav Sharma", "department_code": "CS", "entry_type": "REGULAR",
  "student_status": "ACTIVE", "required_points": "100.00", "earned_points": "70.00", "remaining_points": "30.00",
  "target_reached": false,
  "ledger": [{"ledger_id": 1, "event_id": 1, "event_name": "RoboWars 2026", "points_awarded": "10.00",
@@ -197,15 +207,18 @@ POST /documents/{id}/delete           uploader or Dean: soft delete (blocked whi
 4. GET  /ocr/batches/{id}/records?validation_status=EXCEPTION
 5. PATCH /ocr/records/{rid}                 {"matched_student_usn": "1RV22CS001", "extracted_name": "...",
                                              "extracted_points": 10}   (send only what changes)
-   POST  /ocr/records/{rid}/confirm | /dismiss | /reopen      optional {"comment": "..."}; confirm also takes override fields (below)
+   POST  /ocr/records/{rid}/confirm | /reopen      optional {"comment": "..."}; confirm also takes override fields (below)
+   POST  /ocr/records/{rid}/accept     {"matched_student_usn"?: "...", "comment"?: "..."}  select the student and confirm
+   POST  /ocr/records/{rid}/dismiss    {"reason": "NOT_REGISTERED", "comment"?: "..."}  reason required (below)
+   GET   /ocr/records/{rid}/image?view=row|page    JPEG of the place on the signed list the record was read from
    POST  /ocr/batches/{id}/confirm-valid    confirm every record that is still VALID, in one step
    POST  /ocr/batches/{id}/bulk-confirm/preview   {"record_ids": [...]}  read-only: eligible vs excluded (+ reasons)
    POST  /ocr/batches/{id}/bulk-confirm           {"record_ids": <the previewed eligible ids>, "comment": "..."}
-6. POST /ocr/batches/{id}/commit            every record CONFIRMED or DISMISSED -> awards, all or nothing
+6. POST /ocr/batches/{id}/commit            {"acknowledged_points": [...]}; every record CONFIRMED or DISMISSED -> awards, all or nothing
 ```
-- Batch states: `QUEUED -> PROCESSING -> REVIEW -> COMMITTED`, or `FAILED`. `POST /ocr/batches/{id}/retry` retries a
+- Batch states: `QUEUED -> PROCESSING -> REVIEW -> COMMITTED | DISCARDED`, or `FAILED`. `POST /ocr/batches/{id}/retry` retries a
   FAILED batch (as a new batch). `GET /ocr/batches?status=&document_id=` lists batches.
-- The event comes from the signed list's `event_id` tag (the mock's "resolve event & club" step). OCR's own
+- The event comes from the signed list's `event_id` tag. OCR's own
   event/club reading is reported in `extracted_metadata.event_check` and as `EVENT_MISMATCH` / `CLUB_MISMATCH` /
   `UNMATCHED_EVENT` / `PARTIAL_EVENT_MATCH` batch warnings; nothing is created from OCR text.
 - **Association.** `POST /ocr/batches` takes an optional `association`:
@@ -237,6 +250,11 @@ POST /documents/{id}/delete           uploader or Dean: soft delete (blocked whi
   event warning acknowledged). `bulk-confirm` confirms exactly the ids sent, only if every one is still VALID after
   re-validation (409, nothing confirmed, otherwise); each gets its own `OCR_RECORD_CONFIRMED` audit entry
   (`confirmed_with: "bulk-confirm"`) plus one `OCR_BATCH_BULK_CONFIRMED`. Max 500 ids. Not an award.
+- **Two IDs on a row.** `extracted_usn` is the first ID read; a second one is `raw_extraction.alt_id`. Whichever is
+  registered decides the match. IDs of two different students give `CONFLICTING_IDS` (blocking; select the student).
+- **Suggestions.** For an unmatched `UNKNOWN_USN` / `INVALID_USN` record, `suggested_students` lists up to three registered
+  students whose ID differs only by commonly confused characters (O/0, I/1, S/5). Never matched automatically.
+- **Second reading.** Text that was read twice has both readings in `raw_extraction.cells[].reads`.
 - Batch counters: `pages_processed`, `records_detected`, `valid_records`, `exception_count` (as extracted),
   `record_counts` (current per status) and `issue_counts` (current EXCEPTION records per issue code).
 - Each record has `issues`: codes derived from `validation_message`: `UNKNOWN_USN, INVALID_USN, MISSING_USN,
@@ -252,6 +270,25 @@ POST /documents/{id}/delete           uploader or Dean: soft delete (blocked whi
   `POST /ocr/batches/{id}/mark-failed` (409 before that, or if the batch is not in flight), then `retry`. Nothing is
   reprocessed automatically; a run that finishes after being marked failed is discarded, so no records or awards are
   duplicated.
+
+**Review actions** (Dean only; each is audited, and all or nothing when it covers several records)
+
+| Call | Body | What it does |
+|---|---|---|
+| `POST /ocr/records/{id}/accept` | `matched_student_usn?`, `comment?` | One click. 422 asks for a typed reason when the scan cannot settle a warning (name mismatch, inactive student, student not among the suggestions); 409 for problems nothing can override |
+| `POST /ocr/records/{id}/dismiss` | `reason`, `comment?` | Reject; also a confirmed record. Reasons: `NOT_A_PARTICIPANT`, `NOT_REGISTERED`, `DUPLICATE`, `NOT_ELIGIBLE`, `WRONG_DETAILS`, `OTHER` (comment required) |
+| `POST /ocr/batches/{id}/bulk-dismiss`, `/bulk-reopen` | `record_ids` (max 5000), `reason` (dismiss only), `comment?` | `{batch, records_changed}` |
+| `POST /ocr/batches/{id}/recheck` | none | Exact ID matching again for unmatched open rows: `{batch, records_matched, records_now_ready}`. The batch's `rematch_count` says how many it would match |
+| `POST /ocr/batches/{id}/records` | `matched_student_usn`, `extracted_points`, `page_number` or `line_index`, `reason` | Adds a row OCR missed (201); it still has to be confirmed |
+| `POST /ocr/batches/{id}/attach-event` | `event_id` | Once, for a list without an event |
+| `POST /ocr/batches/{id}/discard` | `reason` | REVIEW -> DISCARDED |
+| `GET /ocr/batches/{id}/points-check` | | `[{points, count, flags, record_ids, read_as}]`; flags `ODD_READING`, `RARE`, `ABOVE_STANDARD`. The commit's `acknowledged_points` must be exactly the flagged values (409 otherwise) |
+| `GET /ocr/batches/{id}/late-rows`, `POST .../late-awards` | `record_ids`, `reason?` | On a COMMITTED batch: rows rejected as not registered whose student exists now |
+| `POST /ledger/{id}/revoke` | `reason` | ACTIVE -> REVOKED; 409 while a correction request for it is open |
+
+The image response has the header `X-Evidence`: `row`, `marked-page`, or `page` (the row's place is not known for certain,
+so nothing is marked). Records also carry `has_evidence`, `decision` (`{by, at, how, reason, comment}`), `award` (on a
+committed batch) and `suggested_students` (at most 3, each with `why`).
 
 `GET /ocr/batches/{id}/records` item:
 ```json
@@ -292,6 +329,6 @@ Entities keyed by text (user accounts, students) use `entity_id = 0`; the email 
 | Dean · OCR Pipeline | `POST /documents`, `POST /ocr/batches`, `GET /ocr/batches/{id}`, `GET .../records`, `PATCH /ocr/records/{id}`, `POST .../confirm` / `dismiss` / `reopen`, `POST .../confirm-valid`, `POST .../commit`, `POST .../retry`, `POST .../mark-failed` |
 | Dean · Claim Approvals | `GET /requests?status=PENDING_DEAN`, `GET /documents?request_id=`, `POST /requests/{id}/dean-review` |
 | Dean · Club Accountability | `GET /clubs/accountability` |
-| Dean · Student Import | none: student import is seed data only for the MVP (CLAUDE.md 18.5) |
-| Dean · Audit & Reports | `GET /students` (completion report), `GET /audit` |
+| Dean · Students | `GET /students`, `POST /students/{usn}/status`, `POST /students/{usn}/assign-usn`, `/students/import/mappings`, `/students/import/preview`, `/students/import/commit` |
+| Dean · Audit & Reports | `GET /students` (completion report), `GET /reports/*`, `GET /audit` |
 | HOD · Department Directory | `GET /students?q=`, `GET /students/{usn}`, `GET /documents?usn=` |

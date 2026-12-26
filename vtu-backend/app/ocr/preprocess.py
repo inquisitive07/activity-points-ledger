@@ -24,6 +24,7 @@ from __future__ import annotations
 import io
 import logging
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -95,30 +96,60 @@ def decode_image(data: bytes) -> "np.ndarray":
     return cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
+# pdfium is not thread-safe, and a page picture for the review (app/ocr/evidence.py) may be rendered while a background
+# run renders its pages: every pdfium call in this module holds this lock.
+_PDFIUM = threading.RLock()
+
+
+def _render(doc, index: int, config: Config):
+    page = doc[index]
+    try:
+        width, height = page.get_size()
+        scale = config.pdf_scale
+        lo, hi = config.pdf_long_side_range
+        if not lo <= max(width, height) * scale <= hi:
+            scale = min(max(config.pdf_long_target / max(width, height), 0.1), 4.0)
+        arr = np.asarray(page.render(scale=scale).to_numpy())
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR) if arr.shape[2] == 4 else arr.copy()
+    finally:
+        page.close()
+
+
 def iter_pdf(data: bytes, config: Config = DEFAULT):
     """Every page as a BGR array, rendered one at a time (a long list never has all its pages in memory at once).
     Pages of ordinary size are rendered at the engine's own scale (2.0), so a clean A4 scan is read exactly as
     before; unusually small or large pages are rendered to about 1700 px on the long side."""
     _need_cv()
     import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(data)
+    with _PDFIUM:
+        doc = pdfium.PdfDocument(data)
+        pages = len(doc)
     try:
-        for index in range(len(doc)):
-            page = doc[index]
-            try:
-                width, height = page.get_size()
-                scale = config.pdf_scale
-                lo, hi = config.pdf_long_side_range
-                if not lo <= max(width, height) * scale <= hi:
-                    scale = min(max(config.pdf_long_target / max(width, height), 0.1), 4.0)
-                bitmap = page.render(scale=scale)
-                arr = np.asarray(bitmap.to_numpy())
-                image = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR) if arr.shape[2] == 4 else arr.copy()
-            finally:
-                page.close()
+        for index in range(pages):
+            with _PDFIUM:
+                image = _render(doc, index, config)
             yield image
     finally:
-        doc.close()
+        with _PDFIUM:
+            doc.close()
+
+
+def load_page(data: bytes, mime_type: str, number: int, config: Config = DEFAULT):
+    """One page (from 1), exactly as iter_pages yields it."""
+    _need_cv()
+    if mime_type != "application/pdf":
+        if number != 1:
+            raise IndexError(f"an image has one page, not {number}")
+        return decode_image(data)
+    import pypdfium2 as pdfium
+    with _PDFIUM:
+        doc = pdfium.PdfDocument(data)
+        try:
+            if not 1 <= number <= len(doc):
+                raise IndexError(f"page {number} of {len(doc)}")
+            return _render(doc, number - 1, config)
+        finally:
+            doc.close()
 
 
 def render_pdf(data: bytes, config: Config = DEFAULT) -> list["np.ndarray"]:
@@ -129,11 +160,12 @@ def page_count(data: bytes, mime_type: str) -> int:
     if mime_type != "application/pdf":
         return 1
     import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(data)
-    try:
-        return len(doc)
-    finally:
-        doc.close()
+    with _PDFIUM:
+        doc = pdfium.PdfDocument(data)
+        try:
+            return len(doc)
+        finally:
+            doc.close()
 
 
 def iter_pages(data: bytes, mime_type: str, config: Config = DEFAULT):
@@ -141,6 +173,26 @@ def iter_pages(data: bytes, mime_type: str, config: Config = DEFAULT):
         yield from iter_pdf(data, config)
     else:
         yield decode_image(data)
+
+
+def render_page(data: bytes, number: int, width: float):
+    """One PDF page (from 1) rendered `width` pixels wide, BGR."""
+    import pypdfium2 as pdfium
+    with _PDFIUM:
+        pdf = pdfium.PdfDocument(data)
+        try:
+            page = pdf[number - 1]
+            return page.render(scale=width / page.get_width()).to_numpy()[:, :, :3].copy()
+        finally:
+            pdf.close()
+
+
+def crop(img, box, margin: float = 0.12):
+    """The text box plus a little paper around it."""
+    x0, y0, x1, y1 = box
+    pad = (y1 - y0) * margin
+    h, w = img.shape[:2]
+    return img[max(0, int(y0 - pad)):min(h, int(y1 + pad) + 1), max(0, int(x0 - pad)):min(w, int(x1 + pad) + 1)]
 
 
 def load_pages(data: bytes, mime_type: str, config: Config = DEFAULT) -> list["np.ndarray"]:

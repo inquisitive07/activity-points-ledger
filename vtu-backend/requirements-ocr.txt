@@ -1,4 +1,5 @@
 # OCR engine (PaddleOCR + PaddlePaddle). Kept separate from requirements.txt because it is large;
 # the API and tests run without it, and OCR reports itself as unavailable if it is not installed.
-paddlepaddle==3.3.1
+# 3.2.2 and not newer: it has a Linux ARM (aarch64) wheel for Python 3.12, so the image runs natively on Apple Silicon.
+paddlepaddle==3.2.2
 paddleocr==3.7.0

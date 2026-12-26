@@ -1,8 +1,6 @@
 # Activity Points Ledger — Technical Implementation Explanation
 
-This document describes what is **actually implemented in the repository today** (branch `database-integration`, last commit `fe7183b`). It was written by reading the code, not the plan. Where the code differs from `CLAUDE.md`, that is called out in [Section 13](#13-deviations-gaps-and-stale-documentation).
-
-I did not run the test suite or the app while writing this, so statements about tests describe what the tests cover, not a current pass/fail result.
+This document describes what is **actually implemented in the repository today** (branch `database-integration`, updated 2026-12-26). It was written by reading the code, not the plan. Where the code differs from `CLAUDE.md`, that is called out in [Section 13](#13-deviations-gaps-and-stale-documentation).
 
 ---
 
@@ -10,12 +8,10 @@ I did not run the test suite or the app while writing this, so statements about 
 
 | Part | Location | Stack | State |
 |---|---|---|---|
-| Backend API | `vtu-backend/` | FastAPI, SQLAlchemy 2, Alembic, PostgreSQL 16, PaddleOCR | Implemented through CLAUDE.md phases 1–13 (see §12) |
+| Backend API | `vtu-backend/` | FastAPI, SQLAlchemy 2, Alembic, PostgreSQL 16, PaddleOCR | Implemented through CLAUDE.md phases 1–15, except PDF reports (see §13) |
 | Frontend | `vtu-ledger/` | React 18, Vite 5, Tailwind 3, React Router 6, Lucide | All role screens call the real API |
 | Spec | `CLAUDE.md`, `activity_points_DBMS.pdf` | — | Authority for schema and rules |
 | Backup | `vtu-ledger-git-backup/` | a bare git copy of the early frontend | Not part of the app |
-
-Roughly 4,700 lines of application Python, 3,300 lines of frontend JS/JSX, and ~250 test functions in 8 test files.
 
 ```
 Browser (React SPA, :5173)
@@ -84,6 +80,10 @@ Constraints that go beyond plain column checks:
 | `current_semester` | `student` | `BETWEEN 1 AND 8` (owner-approved) |
 | FK `student.entry_type → point_requirement.entry_type` | `student` | Required points are looked up, never copied |
 
+Later migrations: `v2_0002` lets a new-activity claim name an unregistered event; `v2_0003` adds `student.admission_number` (unique, nullable) and makes the four foreign keys to `student.usn` `ON UPDATE CASCADE`.
+
+**Two IDs.** A student may have a VTU USN, a college admission number, or both. `app/student_ids.py` is the single lookup (USN or admission number, exact match) used by login, OCR matching, the Dean's selection, search and import. Until the USN is issued `student.usn` holds the admission number; `services/students.assign_usn` (Dean, audited) replaces it and the cascade carries the account, requests, awards and OCR records along.
+
 ### 3.2 View `student_point_summary`
 
 A real SQL view (not a 15th table): `student` JOIN `point_requirement`, LEFT JOIN `point_ledger` filtered to `status = 'ACTIVE'`. `earned_points = COALESCE(SUM(...), 0)` so students with no awards get 0, `remaining_points = GREATEST(required - earned, 0)`, `target_reached = earned >= required`. Earned is not capped. The API reads it through `sps` in `routers/students.py`; no total is stored anywhere.
@@ -97,10 +97,10 @@ A plpgsql function `audit_log_immutable()` and a `BEFORE UPDATE OR DELETE` trigg
 `docker-compose.yml` runs:
 
 - `db` — `postgres:16-alpine`, host port **5433** (5432 on the Mac is a separate Homebrew server).
-- `api` — built from the `Dockerfile`, `platform: linux/amd64` (PaddlePaddle ships x86_64 Linux wheels only; emulated on Apple Silicon), host port **8001**. The start command runs `alembic upgrade head` then `uvicorn --reload`.
+- `api` — built from the `Dockerfile` for the machine's own architecture (PaddlePaddle 3.2.2 has a Linux ARM wheel, so it runs natively on Apple Silicon), host port **8001**. The start command runs `alembic upgrade head` then `uvicorn --reload`.
 - Volumes: `pgdata`, `storage` (uploads), `paddle_models` (OCR model cache).
 
-`docker-compose.frontend.yml` adds an isolated `api-frontend` on port **8002** with its **own database** (`vtu_ledger_frontend`), storage volume and `.env.frontend` (separate JWT secret), for manual testing of the React app. `scripts/seed_frontend.py` refuses to run unless the connected database is that one.
+`docker-compose.frontend.yml` adds an isolated `api-frontend` on port **8002** with its **own database** (`vtu_ledger_frontend`), storage volume and `.env.frontend` (separate JWT secret), for the React app. This is what `./start.sh` in the repository root starts, together with the website. `scripts/seed_frontend.py` refuses to run unless the connected database is that one, and leaves a database that already has students alone.
 
 ### 3.5 Seed data
 
@@ -221,7 +221,10 @@ Both are status changes (`ACTIVE→ARCHIVED`, `ACTIVE|ARCHIVED→DELETED`), allo
 | File | Role |
 |---|---|
 | `ocr/base.py` | `Extractor` interface, `ExtractedRow`, `Extraction`, `ExtractionError` — the engine is replaceable |
-| `ocr/paddle.py` | `PaddleExtractor`: lazy-loads PaddleOCR (PP-OCRv5 mobile det/rec models), one lock because PaddleOCR is not thread-safe, writes the document to a private temp file |
+| `ocr/paddle.py` | `PaddleExtractor`: PaddleOCR (PP-OCRv5 mobile det/rec models), loaded in the background at startup when `OCR_PRELOAD` is on; one document at a time, up to four of its pages at once, each on its own engine (`OCR_PAGE_WORKERS`); doubtful text is read a second time |
+| `ocr/preprocess.py` | Rotation, skew, contrast, noise and size of each page before recognition |
+| `ocr/roster.py` | Comparison with a reference roster, and the "possibly misread" suggestions |
+| `ocr/usn_policy.py` | The approved ID formats, in one place |
 | `ocr/table.py` | `rows_from_lines`: rebuilds table rows from positioned text lines |
 | `ocr/validation.py` | USN matching, name/points/confidence/duplicate/event/club checks |
 | `ocr/pipeline.py` | `process_batch`: background job and its failure handling |
@@ -231,12 +234,14 @@ Both are status changes (`ACTIVE→ARCHIVED`, `ACTIVE|ARCHIVED→DELETED`), allo
 
 ### 8.2 Table reconstruction (`table.py`)
 
-PaddleOCR returns text lines with boxes. Lines on a page are grouped into visual rows (vertical centres within half the median line height) and sorted left to right. A row containing `USN`, `NAME` and `POINT` is the header; text above it is title text (kept for event/club detection); after it each row is split into tokens — first token the USN (if it has a digit), last the points (if it has a digit), the rest the name; an optional leading serial-number column is skipped. Later pages without a header continue the table. Rows that do not fit get a `structure_issue`; rows with neither USN nor points (signatures, footers) go to `unparsed_lines` in metadata. **Nothing is corrected** — raw values are kept and the row confidence is the lowest confidence among its cells.
+PaddleOCR returns text lines with boxes. Lines on a page are grouped into visual rows (vertical centres within half the median line height) and sorted left to right. A row naming an ID column (`USN`, `SIN` or `Admission No`), `NAME` and `POINT` is the header; a list may have both ID columns; text above it is title text (kept for event/club detection); after it each row is split into tokens — first token the USN (if it has a digit), last the points (if it has a digit), the rest the name; an optional leading serial-number column is skipped. Later pages without a header continue the table. Rows that do not fit get a `structure_issue`; rows with neither USN nor points (signatures, footers) go to `unparsed_lines` in metadata. **Nothing is corrected** — raw values are kept and the row confidence is the lowest confidence among its cells.
+
+**Second read (`paddle.py`).** Text read below 0.90 confidence, and ID-like text in no valid format, is cut out of a sharper rendering and recognised once more. The same text twice keeps the better confidence; a malformed ID may become a valid one; when two readings disagree on digits the first one and its low confidence stay, so the Dean checks it. Both readings are kept.
 
 ### 8.3 Batch life cycle
 
 ```
-QUEUED → PROCESSING → REVIEW → COMMITTED
+QUEUED → PROCESSING → REVIEW → COMMITTED | DISCARDED
               └────→ FAILED → (retry creates a NEW batch)
 ```
 
@@ -251,7 +256,7 @@ Rules: only signed point lists, only `ACTIVE` documents; no second batch while o
 
 ### 8.4 Matching and validation (`validation.py`)
 
-- USN is only trimmed and upper-cased (no "O→0" guessing). Auto-match requires: USN format `1RV\d{2}[A-Z]{2}\d{3}`, confidence ≥ 0.90, and an exact registered student. Anything else is left for the Dean.
+- USN is only trimmed and upper-cased (no "O→0" guessing). Auto-match requires an approved format (`1RV24CS001` or `RVCE24BCS001`), confidence ≥ 0.90, and an exact registered student, by either ID. With two IDs on a row, one registered ID is enough; IDs of two different students are a conflict for the Dean. For unknown or malformed IDs the API suggests registered students that differ only by confusable characters; nothing is matched from a suggestion.
 - Problems detected (each becomes a sentence in `validation_message`, mapped to a code by prefix for the UI): unexpected row structure, missing/invalid/unknown USN, USN known but low-confidence, missing name, name mismatch (order/case/accent/punctuation-insensitive), student not `ACTIVE` (warning), missing/invalid points (non-negative, ≤2 decimals, fits `NUMERIC(6,2)`), low confidence, duplicate row in the batch, possible duplicate award (student already has an `ACTIVE` award), and event/club mismatch against the document's tagged event (batch-level, applied to every row). Event/club names are *suggestions only* — nothing is ever created from OCR text.
 - A record with no problems is `VALID`, otherwise `EXCEPTION`.
 
@@ -261,7 +266,11 @@ All actions require the Dean, lock the batch, and work only while it is in `REVI
 
 - `correct` — the Dean may set `matched_student_usn`, `extracted_name`, `extracted_points`; `extracted_usn` and `raw_extraction` are never touched. Old and new values are audited.
 - `confirm` — refuses without a matched student, points or an event tag, or if that student already has an `ACTIVE` award or another confirmed row in the batch. Warnings (name mismatch, low confidence…) may be confirmed over; the messages stay as review history.
-- `dismiss`, `reopen` (back through validation), and `confirm-valid` (confirm every currently `VALID` row in one step; it re-validates first and aborts if confirming would change other rows).
+- `accept` — one click beside the scanned row: selects the suggested student and confirms in one transaction. It stands in for a typed reason only for low confidence or a misread ID.
+- The scanned row (`ocr/evidence.py`) is cut from the stored file, redrawn exactly as OCR saw it. If the saved positions do not land on text, the whole page is shown unmarked rather than a wrong row.
+- Suggestions (`ocr/suggest.py`) allow swapped, missing or extra characters, ranked by how well the name agrees. They never match anyone by themselves.
+- `services/ocr_review.py` holds reject with a reason (single and bulk), bulk reopen, re-check, adding a missed row, attaching an event, discarding, the points check, and late awards.
+- `dismiss` (a reason is required), `reopen` (back through validation), and `confirm-valid` (confirm every currently `VALID` row in one step; it re-validates first and aborts if confirming would change other rows).
 - After every action the batch's open records are **re-validated**, because one change can create or resolve a duplicate on another row; status changes this causes are listed in the audit entry.
 
 ### 8.6 The commit (`commit_batch`) — the only place OCR can touch the ledger
@@ -285,12 +294,13 @@ Audited actions include login/logout, event create/update/status, request submit
 | Area | Endpoints |
 |---|---|
 | Auth | `POST /auth/login`, `GET /auth/me`, `POST /auth/logout` |
-| Students | `GET /students?q=`, `GET /students/{usn}` (summary + ledger), `POST /students/{usn}/status` (Dean) |
+| Students | `GET /students` (search, filters), `GET /students/{usn}` (summary + ledger), `POST /students/{usn}/status`, `…/assign-usn` (Dean), `/students/import/*` (Dean) |
+| Reports | `GET /reports/students`, `/reports/requests` (Dean, HOD), `/reports/clubs` (Dean); CSV or Excel |
 | Events / clubs | `GET/POST /events`, `GET/PATCH /events/{id}`, `POST /events/{id}/status`, `GET /clubs`, `GET /clubs/accountability` |
 | Requests | `POST/GET /requests`, `GET /requests/{id}`, `POST …/withdraw`, `…/club-review`, `…/dean-review`, `…/documents` |
 | Documents | `POST/GET /documents`, `GET /documents/{id}`, `GET …/content`, `POST …/archive`, `…/delete` |
 | Ledger | `POST /ledger/{id}/documents` |
-| OCR (Dean) | `POST/GET /ocr/batches`, `GET …/{id}`, `GET …/{id}/records`, `POST …/retry`, `…/mark-failed`, `…/confirm-valid`, `…/commit`, `PATCH /ocr/records/{id}`, `POST /ocr/records/{id}/confirm|dismiss|reopen` |
+| OCR (Dean) | `POST/GET /ocr/batches`, `GET …/{id}`, `GET …/{id}/records`, `POST …/retry`, `…/mark-failed`, `…/confirm-valid`, `…/commit`, `PATCH /ocr/records/{id}`, `POST /ocr/records/{id}/accept|confirm|dismiss|reopen`, `GET …/{id}/image`, and the review actions listed in `API_INTEGRATION.md`; `POST /ledger/{id}/revoke` |
 | Audit | `GET /audit` (Dean) |
 | Health | `GET /health` |
 
@@ -305,7 +315,7 @@ CORS allows only the configured exact origins (a wildcard is refused at startup)
 - **`api/client.js`** — one `fetch` wrapper: Bearer token from `sessionStorage`, JSON or `FormData` bodies, every non-2xx becomes an `ApiError` carrying the backend's `detail` (422 lists are flattened to readable text and per-field errors), a network failure is status 0, and a 401 on an authenticated call clears the token and notifies listeners. `api.blob` / `downloadDocument` fetch protected files with the header (an `<a href>` cannot send it) and save them via an object URL.
 - **`context/AuthContext.jsx`** — session state. The user object always comes from `/auth/login` or `/auth/me`, never decoded from the token. On load it restores the session via `/auth/me`; `ready` gates routing. Logout revokes server-side before clearing locally.
 - **`hooks/useApi.js`** — data loading with loading/error/`reload` and `AbortController` cancellation (late responses never overwrite newer state).
-- **`hooks/usePoll.js`** — polls one request at a time with growing delay (2 s → 15 s), stops when the job ends or the component unmounts; used for OCR batches. `useNow` drives elapsed-time displays.
+- **`hooks/usePoll.js`** — polls one request at a time with growing delay (2 s → 5 s for OCR), stops when the job ends or the component unmounts; used for OCR batches. `useNow` drives elapsed-time displays.
 - **`App.jsx` / `nav.js`** — role-based routes behind a `Guard`; the guard is only UX, the backend is the real boundary. `ToastContext` surfaces errors/success.
 - **`api/documents.js`** — upload helpers mirroring backend limits for usability, and `uploadAndAttach`, which uploads then attaches each file and records per-file outcomes so one failure does not hide others.
 
@@ -320,13 +330,13 @@ CORS allows only the configured exact origins (a wildcard is refused at startup)
 
 `DeanOcr.jsx` (≈600 lines) is the largest screen. It displays the backend's issue codes, marks which issues block confirmation versus warn (display only; the backend decides), and never decides what may be awarded.
 
-The login page offers a dev-only quick-select of demo accounts (stripped from production builds). There is intentionally no Student Import screen (seed-only for the MVP).
+The login page offers a dev-only quick-select of demo accounts (stripped from production builds). The Dean imports students from a CSV on the Students page (preview, then confirm).
 
 ---
 
 ## 12. Tests
 
-~250 test functions across 8 files in `vtu-backend/tests/`:
+The main files in `vtu-backend/tests/`:
 
 | File | Focus |
 |---|---|
@@ -335,7 +345,11 @@ The login page offers a dev-only quick-select of demo accounts (stripped from pr
 | `test_auth.py` | Login, disabled accounts, token revocation, rate limiting, role/department/club/student scoping |
 | `test_workflow.py` | Event lifecycle, request state machine, eligibility rules, club review, Dean approval, correction supersession, accountability counts |
 | `test_documents.py` | Upload validation (MIME/signature/size), storage failure handling, vault scoping, evidence links, archive/delete |
+| `test_ocr_review.py`, `test_ocr_evidence.py` | One-click accept, suggestions, reject reasons, bulk actions, re-check, added rows, discard, points check, late awards, revoke; the image of each row |
 | `test_ocr.py` | Batch life cycle, extraction via a fake extractor, validation rules, review actions, re-validation, retry/stalled recovery, commit atomicity and rollback |
+| `test_two_ids.py` | USN and admission number: matching rules, login, search, assignment, import |
+| `test_reports_clubs.py` | Export access, scope, formula safety; the club list importer |
+| `test_second_read.py` | Which text is read twice and which reading is used |
 | `test_integration.py` | End-to-end flows |
 | `test_db_safety.py` | The guards below |
 
@@ -350,16 +364,15 @@ Run with `docker compose exec api pytest -q tests`.
 These are the places where the code, `CLAUDE.md` and the other docs do not line up. I'm listing them rather than smoothing them over.
 
 1. **PP-Structure is not used.** CLAUDE.md specifies "PaddleOCR + PP-Structure". The code uses PaddleOCR text detection/recognition only (`requirements-ocr.txt` has `paddleocr` and `paddlepaddle`, no PP-Structure/table model) and rebuilds tables with custom geometry code in `ocr/table.py`. It works for the expected `USN | NAME | POINTS` layout; heavily irregular tables would fail with `structure_issue`/`ExtractionError`. Switching to PP-Structure's table recognition would need approval and a new `Extractor` implementation (the interface makes that contained).
-2. **Proposed, not yet owner-approved OCR constants.** `validation.py` labels these as proposals: the USN pattern (`1RV…`, RVCE demo format) and the 0.90 low-confidence threshold. They are hard-coded.
-3. **`README.md` is partly stale.** Its "Schema highlights (pre-rebuild)" section describes the old UUID schema, and `vtu-ledger/README.md` still says only login and the student dashboard use the API and that other screens use `src/data/mock.js`. That file no longer exists and the later commits migrated every screen to the API.
+2. **Proposed, not yet owner-approved OCR constant:** the 0.90 low-confidence threshold (hard-coded). The two ID formats were approved on 2026-12-26.
+3. **Clubs.** `app/data/clubs.json` was compiled from public search results, not from an official export, so it may be incomplete.
 4. **Rate limiting is per process and in-memory** (`ratelimit.py`); it resets on restart and does not work across multiple API instances.
 5. **OCR background work uses FastAPI background tasks** (owner-approved MVP choice). A restart loses an in-flight run; the `mark-failed` + retry path exists for exactly that.
 6. **Local file storage, not S3/R2** (owner-approved MVP choice); the `Storage` interface is in place for replacement.
-7. **Not implemented yet (CLAUDE.md phase 15):** CSV/Excel/PDF report exports and the department/event/club report catalogue beyond the screens above. The HOD view is a read-only directory, not a report generator. Student import is seed-only by decision.
+7. **Not implemented:** PDF reports and frontend tests. CSV and Excel exports exist.
 8. **Certificate OCR** (student form pre-fill) is not implemented (lower priority per CLAUDE.md).
 9. **HOD document scope** relies on the uploader being a student of the HOD's department or the document backing such a student's request/award; documents with no such link (e.g. a club-uploaded sheet) are not visible to HOD.
 10. **Legacy migrations** in `alembic/versions/` are unused but kept; `alembic.ini` points only at `versions_v2`.
-11. **Test status is unverified here.** No end-to-end run of the stack or suite was performed for this write-up.
 
 ---
 

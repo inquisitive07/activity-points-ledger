@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from app.models import AuditLog, Club, Document, Event, OcrRecord
 from app.ocr.association import compare, extract_candidates, name_key
 from test_ocr import (AARAV_USN, CLOUD, CLOUD_TITLE, DEAN, HOD, AARAV, ISHITA, KARTHIK, NEHA, ROBOTICS, ROBOWARS,  # noqa: F401
-                      FakeExtractor, api, as_, audits, batch, by_usn, event_id, fake, good_rows, official_state,
+                      FakeExtractor, api, as_, audits, batch, by_usn, checked_points, event_id, fake, good_rows, official_state,
                       records, row, signed_list)
 
 DIYA = "1RV22IS014"
@@ -363,7 +363,7 @@ def test_bulk_confirm_all_eligible(api, as_, db, fake):
     assert sorted(batch_entry.new_values["confirmed_record_ids"]) == sorted(ids)
     # confirming is not awarding: the ledger and requests are unchanged until the separate commit
     assert official_state(db) == official
-    commit = api.post(f"/ocr/batches/{bid}/commit", headers=as_(DEAN))
+    commit = api.post(f"/ocr/batches/{bid}/commit", headers=as_(DEAN), json=checked_points(api, as_, bid))
     assert commit.status_code == 200 and commit.json()["awards_created"] == 3
     assert official_state(db) != official
 
@@ -502,7 +502,7 @@ def test_bulk_limits_and_already_decided_records(api, as_, db, fake):
     preview(api, as_, bid, list(range(1, 502)), expect=422)
     neha, ishita = by_usn(recs, NEHA)["ocr_record_id"], by_usn(recs, ISHITA)["ocr_record_id"]
     bulk(api, as_, bid, [neha])
-    assert api.post(f"/ocr/records/{ishita}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{ishita}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     p = preview(api, as_, bid, [neha, ishita])
     assert p["summary"] == {"eligible": 0, "override_required": 0, "IDENTITY": 0, "INTEGRITY": 0, "UNAVAILABLE": 2,
                             "PAUSED": 0, "ALREADY_CONFIRMED": 1, "DISMISSED": 1}

@@ -98,7 +98,8 @@ def _row_out(r: svc.Row) -> ImportRowOut:
                         admission_year=r.admission_year, entry_type=r.entry_type, student_status=r.student_status,
                         current_semester=r.current_semester, department_code=r.department_code,
                         department_name=r.department_name, action=r.action, problems=r.problems,
-                        warnings=r.warnings, differences=r.differences)
+                        warnings=r.warnings, differences=r.differences,
+                        admission_number=r.admission_number)
 
 
 @router.post("/preview", response_model=StudentImportPreviewOut)

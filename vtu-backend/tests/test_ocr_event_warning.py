@@ -148,7 +148,7 @@ def test_acknowledgment_is_stored_audited_and_persists(api, as_, db, fake):
     # ... and across later review operations.
     first, second = recs[0]["ocr_record_id"], recs[1]["ocr_record_id"]
     confirm_record(api, as_, first)
-    assert api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{second}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     assert api.post(f"/ocr/records/{second}/reopen", headers=as_(DEAN)).status_code == 200
     assert api.patch(f"/ocr/records/{second}", headers=as_(DEAN), json={"extracted_points": "12"}).status_code == 200
     after = batch(api, as_, bid)
@@ -202,7 +202,7 @@ def test_cannot_confirm_or_commit_without_acknowledgment(api, as_, db, fake):
     assert "not acknowledged" in confirm_valid(api, as_, bid, expect=409)["detail"]
     assert "not acknowledged" in commit(api, as_, bid, expect=409)["detail"]
     # Dismissing and correcting do not move a record toward an award, so they stay available.
-    assert api.post(f"/ocr/records/{recs[2]['ocr_record_id']}/dismiss", headers=as_(DEAN)).status_code == 200
+    assert api.post(f"/ocr/records/{recs[2]['ocr_record_id']}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     assert api.patch(f"/ocr/records/{recs[1]['ocr_record_id']}", headers=as_(DEAN),
                      json={"extracted_points": "11"}).status_code == 200
     after = records(api, as_, bid)
@@ -278,7 +278,7 @@ def test_acknowledgment_does_not_make_invalid_records_valid(api, as_, db, fake):
     # The batch cannot be committed while exceptions are undecided.
     assert "have not been reviewed" in commit(api, as_, bid, expect=409)["detail"]
     for n in (3, 4, 5, 6, 7, 8, 9):
-        assert api.post(f"/ocr/records/{recs[n]}/dismiss", headers=as_(DEAN)).status_code == 200
+        assert api.post(f"/ocr/records/{recs[n]}/dismiss", headers=as_(DEAN), json={"reason": "NOT_A_PARTICIPANT"}).status_code == 200
     out = commit(api, as_, bid)
     assert out["awards_created"] == 2 and out["records_dismissed"] == 7
     assert {r.matched_student_usn for r in db.scalars(select(OcrRecord).where(

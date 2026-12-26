@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
-import { INPUT_AUTO } from './ui.jsx';
+import { INPUT_AUTO, StudentIds } from './ui.jsx';
 
 /**
  * Searchable student selection for OCR record correction. Searches the existing directory endpoint
@@ -27,7 +27,7 @@ export function StudentPicker({ value, onChange, label = 'Matched student USN', 
 
   return (
     <div className="relative w-56">
-      <input className={`${INPUT_AUTO} w-full font-mono`} value={value} disabled={disabled} placeholder="Name or USN (blank = none)"
+      <input className={`${INPUT_AUTO} w-full font-mono`} value={value} disabled={disabled} placeholder="Name or ID (blank = none)"
         role="combobox" aria-label={label} aria-expanded={showList} aria-controls={`${id}-list`} aria-autocomplete="list"
         aria-activedescendant={active >= 0 ? `${id}-opt-${active}` : undefined}
         onChange={(e) => { onChange(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)} onKeyDown={onKey} />
@@ -40,7 +40,7 @@ export function StudentPicker({ value, onChange, label = 'Matched student USN', 
             <li key={s.usn} id={`${id}-opt-${i}`} role="option" aria-selected={i === active}
               onMouseDown={(e) => { e.preventDefault(); pick(s); }}
               className={`cursor-pointer px-3 py-1.5 ${i === active ? 'bg-primary-tint' : 'hover:bg-canvas'}`}>
-              <div className="font-mono text-xs text-ink">{s.usn}</div>
+              <StudentIds s={s} className="text-xs text-ink" />
               <div className="text-xs text-mute">{s.name} · {s.department_code}</div>
             </li>
           ))}

@@ -60,7 +60,7 @@ export const STATUS_TONE = {
   // documents
   ARCHIVED: 'mute', DELETED: 'err',
   // OCR batches and records
-  QUEUED: 'mute', PROCESSING: 'info', REVIEW: 'warn', COMMITTED: 'ok', FAILED: 'err',
+  QUEUED: 'mute', PROCESSING: 'info', REVIEW: 'warn', COMMITTED: 'ok', FAILED: 'err', DISCARDED: 'mute',
   VALID: 'ok', EXCEPTION: 'err', CONFIRMED: 'ok', DISMISSED: 'mute',
   // students and accounts
   GRADUATED: 'info', INACTIVE: 'warn', DISABLED: 'err',
@@ -154,6 +154,11 @@ export const ProgressBar = ({ value, label, tone = 'brand', className = '' }) =>
   </div>
 );
 
+/** A student's ID(s): the USN and, when it is a different one, the admission number. */
+export const StudentIds = ({ s, className = 'text-xs text-mute' }) => (
+  <div className={`font-mono ${className}`}>{s.usn}{s.admission_number && s.admission_number !== s.usn && <span className="block text-[11px] opacity-80" title="Admission number">{s.admission_number}</span>}</div>
+);
+
 // --- numbers ---------------------------------------------------------------------------------------------------------
 
 /**
@@ -189,11 +194,21 @@ export const Stat = ({ n, label, tone }) => (
 
 // --- feedback states -------------------------------------------------------------------------------------------------
 
-export const Loading = ({ label = 'Loading…', compact = false }) => (
+/** Placeholder while loading: grey rows about the size of a list, so the page does not jump when the data arrives. */
+export const Loading = ({ label = 'Loading…', compact = false, spinner = compact }) => (!spinner ? (
+  <div role="status" className="space-y-3 py-2">
+    <span className="sr-only">{label}</span>
+    {[92, 78, 85, 70, 88, 74].map((w, i) => (
+      <div key={i} className="flex animate-pulse gap-4 motion-reduce:animate-none" aria-hidden="true">
+        <div className="h-9 w-1/4 rounded bg-gray-100" /><div className="h-9 flex-1"><div className="h-9 rounded bg-gray-100" style={{ width: `${w}%` }} /></div>
+      </div>
+    ))}
+  </div>
+) : (
   <div role="status" className={`flex items-center justify-center gap-2 text-sm text-mute ${compact ? 'py-3' : 'py-10'}`}>
     <Loader2 size={16} className="animate-spin text-primary" aria-hidden="true" /> {label}
   </div>
-);
+));
 
 /** Inline error panel for a failed load; shows the backend's message and an optional retry. */
 export const ErrorState = ({ error, title = 'Could not load this page', onRetry }) => (
@@ -249,14 +264,14 @@ const colClass = (c) => (typeof c === 'object' && c?.className) || '';
  * a column's className (e.g. 'hidden md:table-cell') applies to its header and cells, to drop columns on small screens.
  */
 export const Table = ({ cols, rows, empty = 'Nothing here yet.', caption }) => (
-  <div className="relative overflow-x-auto">  {/* relative: clips sr-only labels too, else they widen the page */}
+  <div className="relative max-h-[80vh] overflow-auto">  {/* a long table scrolls here, under its fixed header row; relative: clips sr-only labels too, else they widen the page */}
     <table className="w-full text-sm">
       {caption && <caption className="sr-only">{caption}</caption>}
       <thead>
         <tr className="border-b border-line">
           {cols.map((c, i) => (
             <th key={colKey(c, i)} scope="col" aria-sort={typeof c === 'string' ? undefined : c.ariaSort}
-              className={`whitespace-nowrap px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-mute ${colClass(c)}`}>{colLabel(c)}</th>
+              className={`sticky top-0 z-10 whitespace-nowrap bg-white px-3 py-2.5 text-left shadow-[inset_0_-1px_0] shadow-line text-xs font-medium uppercase tracking-wide text-mute ${colClass(c)}`}>{colLabel(c)}</th>
           ))}
         </tr>
       </thead>

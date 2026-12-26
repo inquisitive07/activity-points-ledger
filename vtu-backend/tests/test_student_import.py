@@ -145,7 +145,7 @@ def test_preview_reports_and_writes_nothing(api, as_, db, approved):
 def test_invalid_values_are_reported_per_row(api, as_, approved):
     future = str(date.today().year + 1)
     body = preview(api, as_, csv(
-        line(1, usn="RVCE24XQR001"),            # 2: proposed format, not approved
+        line(1, usn="RVCE24XQ001"),             # 2: neither approved format
         line(2, usn="1RV24XQ0O2"),              # 3: letter O
         line(3, usn=""),                        # 4
         line(4, email=""),                      # 5
@@ -366,7 +366,7 @@ def test_ocr_matches_an_imported_student_without_confirming_or_awarding(api, as_
     assert (r[2]["matched_student_department"], r[2]["matched_student_department_name"]) == GAMMA_DEPT
     assert r[2]["issues"] == ["NAME_MISMATCH"]                         # name mismatch stays visible
     assert r[3]["issues"] == ["UNKNOWN_USN"] and r[3]["matched_student_usn"] is None   # not imported: unknown
-    assert r[4]["issues"] == ["INVALID_USN"]                           # unapproved format stays invalid
+    assert r[4]["issues"] == ["UNKNOWN_USN"]                           # an admission number nobody registered
     assert batch["status"] == "REVIEW" and "CONFIRMED" not in {x["validation_status"] for x in recs}
     assert official_state(db) == before                                # no award, no request change
 

@@ -81,7 +81,7 @@ def test_each_exception_reason_is_reported_with_its_own_sentence(api, as_, db, f
     assert next(r for r in recs if r["row_number"] == 3)["issues"] == ["MISSING_USN"]
     # per batch, each record counts once per reason group (low confidence is one group, not two)
     reasons = api.get(f"/ocr/batches/{first['ocr_batch_id']}", headers=as_(DEAN)).json()["reason_counts"]
-    assert reasons == {"NOT_REGISTERED": 0, "INVALID_USN": 1, "MISSING_USN": 1, "LOW_CONFIDENCE": 1,
+    assert reasons == {"NOT_REGISTERED": 0, "NOT_MATCHED_YET": 0, "INVALID_USN": 1, "MISSING_USN": 1, "LOW_CONFIDENCE": 1,
                        "NAME_MISMATCH": 0, "INVALID_POINTS": 1, "MISSING_POINTS": 1, "DUPLICATE": 2, "OTHER": 0}
 
 
@@ -101,25 +101,25 @@ def test_issue_details_split_and_rejoin(message, expected):
 # --- the USN syntax policy -------------------------------------------------------------------------------------------
 
 def test_only_approved_formats_are_accepted_by_validation():
-    assert [f.name for f in usn_policy.APPROVED_FORMATS] == ["OFFICIAL_1RV"]
+    assert [f.name for f in usn_policy.APPROVED_FORMATS] == ["OFFICIAL_1RV", "RVCE_ID"]
     assert usn_policy.usn_format_ok("1RV24XA101")
-    assert not usn_policy.usn_format_ok("RVCE25ABC067")                 # proposed, not approved
+    assert usn_policy.usn_format_ok("RVCE25ABC067") and not usn_policy.usn_format_ok("RVCE25AB067")
     assert usn_policy.known_format("RVCE25ABC067") is usn_policy.RVCE_ID
     assert usn_policy.RVCE_ID.admission_year("RVCE25ABC067") == 2025
     assert usn_policy.OFFICIAL_1RV.admission_year("1RV24XA101") == 2024
 
 
-def test_the_proposed_format_is_still_an_invalid_usn_in_ocr_review(api, as_, db, fake):
-    fake.rows = [row("RVCE25ABC067", "Proposed Format", number=1)]
+def test_an_unregistered_admission_number_is_unknown_not_invalid(api, as_, db, fake):
+    fake.rows = [row("RVCE25ABC067", "Nobody Registered", number=1)]
     r = run(api, as_, db)[1][0]
-    assert r["issues"] == ["INVALID_USN"] and r["matched_student_usn"] is None
+    assert r["issues"] == ["UNKNOWN_USN"] and r["matched_student_usn"] is None
 
 
-def test_approving_a_format_is_one_change_in_the_policy(monkeypatch):
-    """What approval would look like: no other OCR code changes (validation reads APPROVED_FORMATS)."""
+def test_the_policy_is_the_only_place_that_decides_formats(monkeypatch):
+    """Validation reads APPROVED_FORMATS; nothing else in the OCR code knows a format."""
     from app.ocr import validation
-    monkeypatch.setattr(usn_policy, "APPROVED_FORMATS", (usn_policy.OFFICIAL_1RV, usn_policy.RVCE_ID))
-    assert validation.usn_format_ok(normalize_usn(" rvce25abc067 "))
+    monkeypatch.setattr(usn_policy, "APPROVED_FORMATS", (usn_policy.OFFICIAL_1RV,))
+    assert not validation.usn_format_ok(normalize_usn(" rvce25abc067 "))
 
 
 def test_every_issue_code_belongs_to_one_reason_group():

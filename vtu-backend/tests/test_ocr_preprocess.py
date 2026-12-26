@@ -361,7 +361,49 @@ class StubEngine:
 def extractor(preprocess=True):
     ex = PaddleExtractor(preprocess=preprocess)
     ex._engine, ex._orientation, ex._orientation_note = StubEngine(), oracle(0), None
+    ex.workers = 1                                             # one page at a time; see the parallel test below
     return ex
+
+
+def test_pages_read_at_the_same_time_stay_in_order_and_each_engine_does_one_page_at_a_time(base, monkeypatch):
+    import threading
+    import time
+
+    class SlowEngine:
+        """Reads the page's own width back as a name; the first page is the slowest, so later ones finish first."""
+        busy = running = most = 0
+        lock = threading.Lock()
+
+        def predict(self, image):
+            with SlowEngine.lock:
+                assert not self.busy
+                self.busy = True
+                SlowEngine.running += 1
+                SlowEngine.most = max(SlowEngine.most, SlowEngine.running)
+            time.sleep(0.5 if image.shape[1] > 1700 else 0.05)
+            with SlowEngine.lock:
+                self.busy = False
+                SlowEngine.running -= 1
+            return [{"rec_texts": [f"width {image.shape[1]}"], "rec_scores": [0.99], "rec_boxes": [(0, 0, 9, 9)]}]
+
+    ex = extractor()
+    ex.workers, ex._engine = 3, SlowEngine()
+    monkeypatch.setattr(ex, "_load", SlowEngine)
+    sizes = [base, base[:, :900], base[:, :800], base[:, :700], base[:, :600]]
+    done = []
+    pages, _ = ex._predict_preprocessed(dfx.pdf(sizes), "application/pdf", lambda n, total: done.append((n, total)))
+    widths = [int(p["rec_texts"][0].split()[1]) for p in pages]
+    assert len(set(widths)) == 5 and widths == sorted(widths, reverse=True)       # page order, not finishing order
+    assert done == [(n, 5) for n in range(1, 6)]
+    assert 1 < SlowEngine.most <= 3 and len(ex._more_engines) == 2
+
+
+def test_no_model_gets_more_threads_than_there_are_cpus(monkeypatch):
+    from app.ocr import paddle
+    monkeypatch.setattr(paddle, "cpus", lambda: 2)
+    assert PaddleExtractor().workers == 1 and PaddleExtractor()._threads() == 2
+    monkeypatch.setattr(paddle, "cpus", lambda: 8)
+    assert PaddleExtractor().workers == 4 and PaddleExtractor()._threads() == 1
 
 
 def test_the_engine_receives_preprocessed_page_arrays(base):

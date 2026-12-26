@@ -180,7 +180,9 @@ def test_a_poor_jpeg_scan_is_not_made_worse(engine, page):
 # --- already fine: nothing happens --------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("layout, students", [("rvce", S), ("usn_first", S[:5])])
-def test_a_clean_page_is_untouched_and_reads_identically(engine, layout, students):
+def test_a_clean_page_is_untouched_and_reads_identically(engine, layout, students, monkeypatch):
+    monkeypatch.setattr("app.config.settings.ocr_second_read", False)     # it runs only with preprocessing on, and may
+                                                                          # raise a confidence; tests/test_second_read.py
     img = dfx.page(students, layout)
     r = compare(engine, f"clean {layout}", dfx.png(img))
     assert operations(r) == [] and r["on"].metadata["preprocessing"]["pages_changed"] == 0
@@ -221,9 +223,9 @@ def test_uncertain_usns_stay_exactly_as_read_on_a_turned_page(engine):
     assert operations(r) == ["rotate_90"] and len(r["on"].rows) == 7
     assert by_name["Misread Student"].usn == "1RV2CS0099"                    # the short number is not repaired
     assert by_name["Foreign Id"].usn == "IRV22CS001"                          # 'I' is not turned into '1'
-    assert by_name["Ayush M S"].usn == "9986811551"                           # a phone number is not guessed into a USN
-    assert by_name["Mutturaj Kandeppanor"].usn is None and by_name["Aditya Suresh Moolya"].points is None
-    assert not any(usn_format_ok(by_name[n].usn) for n in ("Misread Student", "Foreign Id", "Ayush M S"))
+    assert by_name["Tejas K N"].usn == "9000000001"                           # a phone number is not guessed into a USN
+    assert by_name["Basavraj Hulleppanur"].usn is None and by_name["Nikhil Mahesh Bangeri"].points is None
+    assert not any(usn_format_ok(by_name[n].usn) for n in ("Misread Student", "Foreign Id", "Tejas K N"))
     assert (by_name["Neha Patil"].usn, by_name["Karthik Bhat"].points) == ("1RV22CD033", "7.5")
 
 

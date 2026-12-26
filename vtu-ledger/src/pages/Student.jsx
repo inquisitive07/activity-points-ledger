@@ -96,6 +96,7 @@ export function StudentHome() {
               <DetailList className="grid-cols-2 lg:grid-cols-1 xl:grid-cols-2" items={[
                 ['Name', s.name],
                 ['USN', <span className="font-mono">{s.usn}</span>],
+                s.admission_number && s.admission_number !== s.usn && ['Admission number', <span className="font-mono">{s.admission_number}</span>],
                 ['Department', s.department_code],
                 ['Entry type', `${statusLabel(s.entry_type)} entry`],
                 ['Semester', semesterLabel(s.current_semester)],

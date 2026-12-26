@@ -186,10 +186,10 @@ def test_a_malformed_proposals_file_is_refused(api, as_, mapping, proposals, mes
 
 def test_the_shipped_proposals_need_the_deans_approval(api, as_):
     m = listing(api, as_)                         # default file, against the seeded test departments
-    assert len(m) == 15
+    assert len(m) == 29
     assert all(p["status"] != "VERIFIED" and p["verified_by"] is None for p in m.values())
     statuses = [p["status"] for p in m.values()]
-    assert statuses == ["UNVERIFIED"] * 15                     # owner decisions recorded; the Dean still approves
+    assert statuses == ["UNVERIFIED"] * 29                     # owner decisions recorded; the Dean still approves
     existing = {p["department_code"] for p in m.values() if p["status"] == "UNVERIFIED" and not p["new_department"]}
     new = {p["department_code"] for p in m.values() if p["new_department"]}
     assert existing == {"CS", "IS", "CY", "CD", "AI", "EC", "ME", "CV"}

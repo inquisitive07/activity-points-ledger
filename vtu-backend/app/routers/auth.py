@@ -9,8 +9,8 @@ from app.audit import audit
 from app.db import get_db
 from app.deps import LOGOUT, Auth, get_auth, get_current_user
 from app.models import AccountStatus, Club, Department, Role, Student, UserAccount
-from app.ocr.usn_policy import usn_format_ok
 from app.schemas import LoginIn, TokenOut, UserOut
+from app.student_ids import find_student
 from app.security import create_token, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -34,17 +34,17 @@ def to_out(user: UserAccount, db: Session) -> UserOut:
 
 
 def find_account(db: Session, identifier: str) -> UserAccount | None:
-    """The account a login identifier names: a college email (any role), or a USN (student accounts only).
+    """The account a login identifier names: a college email (any role), or a USN or admission number (student accounts only).
 
-    A USN is resolved through user_account.student_usn and only when exactly one STUDENT account has it; anything else
-    (no account, several accounts, a USN outside the approved formats) is treated as an unknown account. The identity
+    Either ID is resolved to its student (app/student_ids.py) and only when exactly one STUDENT account has it; anything
+    else (no such student, no account, several accounts) is treated as an unknown account. The identity
     in the token is still the account's email."""
     if "@" in identifier:
         return db.get(UserAccount, identifier.lower())
-    usn = identifier.replace(" ", "").upper()
-    if not usn_format_ok(usn):
+    student = find_student(db, identifier)
+    if student is None:
         return None
-    accounts = db.scalars(select(UserAccount).where(UserAccount.student_usn == usn,
+    accounts = db.scalars(select(UserAccount).where(UserAccount.student_usn == student.usn,
                                                     UserAccount.role == Role.STUDENT).limit(2)).all()
     return accounts[0] if len(accounts) == 1 else None
 

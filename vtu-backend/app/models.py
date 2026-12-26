@@ -68,6 +68,7 @@ class OcrBatchStatus(StrEnum):
     REVIEW = "REVIEW"
     COMMITTED = "COMMITTED"
     FAILED = "FAILED"
+    DISCARDED = "DISCARDED"        # closed by the Dean without awarding (migration v2_0004)
 
 
 class ValidationStatus(StrEnum):
@@ -142,6 +143,9 @@ class Student(Base):
     admission_year: Mapped[int] = mapped_column(SmallInteger)
     current_semester: Mapped[int | None] = mapped_column(SmallInteger)
     student_status: Mapped[str] = mapped_column(String(20))
+    # The college admission number (e.g. RVCE24BCS001). Until VTU issues the USN, `usn` holds the same value
+    # (owner-approved 2026-12-26, migration v2_0003; app/student_ids.py).
+    admission_number: Mapped[str | None] = mapped_column(String(20), unique=True)
     __table_args__ = (
         CheckConstraint(one_of("entry_type", EntryType), name="entry_type"),
         CheckConstraint("current_semester BETWEEN 1 AND 8", name="current_semester"),
@@ -162,7 +166,7 @@ class UserAccount(Base):
     password_hash: Mapped[str] = mapped_column(Text)
     role: Mapped[str] = mapped_column(String(20))
     account_status: Mapped[str] = mapped_column(String(20))
-    student_usn: Mapped[str | None] = mapped_column(ForeignKey("student.usn"), index=True)
+    student_usn: Mapped[str | None] = mapped_column(ForeignKey("student.usn", onupdate="CASCADE"), index=True)
     department_code: Mapped[str | None] = mapped_column(ForeignKey("department.department_code"))
     club_id: Mapped[int | None] = mapped_column(ForeignKey("club.club_id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), **now_default())
@@ -254,7 +258,7 @@ class OcrRecord(Base):
     page_number: Mapped[int] = mapped_column(Integer)
     row_number: Mapped[int | None] = mapped_column(Integer)
     extracted_usn: Mapped[str | None] = mapped_column(String(20))           # what OCR read
-    matched_student_usn: Mapped[str | None] = mapped_column(ForeignKey("student.usn"), index=True)  # who it is
+    matched_student_usn: Mapped[str | None] = mapped_column(ForeignKey("student.usn", onupdate="CASCADE"), index=True)  # who it is
     extracted_name: Mapped[str | None] = mapped_column(String(150))
     extracted_points: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
     confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
@@ -271,7 +275,7 @@ class PointRequest(Base):
     """A student's request for an Activity Point action. Not an award."""
     __tablename__ = "point_request"
     request_id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    usn: Mapped[str] = mapped_column(ForeignKey("student.usn"), index=True)
+    usn: Mapped[str] = mapped_column(ForeignKey("student.usn", onupdate="CASCADE"), index=True)
     # NULL for a claim that names an unregistered activity (claimed_event_name) until the Dean links it to a
     # registered event when approving it (owner-approved 2026-11-29, migration v2_0002).
     event_id: Mapped[int | None] = mapped_column(ForeignKey("event.event_id"), index=True)
@@ -324,7 +328,7 @@ class PointLedger(Base):
     """The official award record. Rows are never deleted; corrections supersede them."""
     __tablename__ = "point_ledger"
     ledger_id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    usn: Mapped[str] = mapped_column(ForeignKey("student.usn"), index=True)
+    usn: Mapped[str] = mapped_column(ForeignKey("student.usn", onupdate="CASCADE"), index=True)
     event_id: Mapped[int] = mapped_column(ForeignKey("event.event_id"), index=True)
     points_awarded: Mapped[Decimal] = mapped_column(Numeric(6, 2))
     award_date: Mapped[date] = mapped_column(Date)

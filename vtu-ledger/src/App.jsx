@@ -1,20 +1,31 @@
+import { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { useAuth } from './context/AuthContext.jsx';
 import Layout from './components/Layout.jsx';
 import { Loading } from './components/ui.jsx';
 import Login from './pages/Login.jsx';
-import { StudentHome, StudentEvents, Claims, Vault } from './pages/Student.jsx';
-import { ClubDashboard, ClubEvents, ClubQueue } from './pages/Club.jsx';
-// Student import lives on the Dean's Students page (components/StudentImport.jsx, POST /students/import/*).
-import DeanAudit from './pages/DeanAudit.jsx';
-import DeanOcr from './pages/DeanOcr.jsx';
-import DeanHome from './pages/DeanHome.jsx';
-import DeanClaims from './pages/DeanClaims.jsx';
-import DeanStudents from './pages/DeanStudents.jsx';
-import DeanEvents from './pages/DeanEvents.jsx';
-import DeanClubs from './pages/DeanClubs.jsx';
-import Hod from './pages/Hod.jsx';
 import { HOME } from './nav.js';
+
+// Each role's pages are separate files, fetched when first opened: a student never downloads the Dean's pages.
+const page = (load, name = 'default') => lazy(() => load().then((m) => ({ default: m[name] })));
+const student = () => import('./pages/Student.jsx');
+const club = () => import('./pages/Club.jsx');
+const StudentHome = page(student, 'StudentHome');
+const StudentEvents = page(student, 'StudentEvents');
+const Claims = page(student, 'Claims');
+const Vault = page(student, 'Vault');
+const ClubDashboard = page(club, 'ClubDashboard');
+const ClubEvents = page(club, 'ClubEvents');
+const ClubQueue = page(club, 'ClubQueue');
+// Student import lives on the Dean's Students page (components/StudentImport.jsx, POST /students/import/*).
+const DeanAudit = page(() => import('./pages/DeanAudit.jsx'));
+const DeanOcr = page(() => import('./pages/DeanOcr.jsx'));
+const DeanHome = page(() => import('./pages/DeanHome.jsx'));
+const DeanClaims = page(() => import('./pages/DeanClaims.jsx'));
+const DeanStudents = page(() => import('./pages/DeanStudents.jsx'));
+const DeanEvents = page(() => import('./pages/DeanEvents.jsx'));
+const DeanClubs = page(() => import('./pages/DeanClubs.jsx'));
+const Hod = page(() => import('./pages/Hod.jsx'));
 
 const homeOf = (user) => (user && HOME[user.role]) || null;
 
@@ -23,12 +34,12 @@ function Guard({ role, children }) {
   const { user } = useAuth();          // App renders routes only once the session check is `ready`
   if (!homeOf(user)) return <Navigate to="/login" replace />;
   if (user.role !== role) return <Navigate to={homeOf(user)} replace />;
-  return <Layout>{children}</Layout>;
+  return <Layout><Suspense fallback={<div className="mx-auto max-w-7xl px-4 py-6 md:px-6 lg:px-8"><Loading label="Loading the page…" /></div>}>{children}</Suspense></Layout>;
 }
 
 export default function App() {
   const { user, ready } = useAuth();
-  if (!ready) return <Loading label="Restoring your session…" />;
+  if (!ready) return <Loading label="Restoring your session…" spinner />;
   const home = homeOf(user);
   return (
     <Routes>

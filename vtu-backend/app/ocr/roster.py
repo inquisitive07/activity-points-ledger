@@ -24,9 +24,9 @@ the official USN validation in app/ocr/validation.py):
                            establishes identity.
   Student ID formats       the official USN format (1RV + yy + 2 letters + 3 digits, app/ocr/validation.py) and the
                            newer RVCE ID format seen on real lists (RVCE + yy + 3 letters + 3 digits, e.g. given to the
-                           2025 intake). Both carry the admission year yy. Only the official format can be in the roster;
-                           an RVCE-format ID of another year is OTHER_COHORT, of the roster year UNKNOWN_USN. The official
-                           validation still treats the RVCE format as invalid; this rule exists only in this evaluation.
+                           2025 intake). Both carry the admission year yy, and either identifies a roster student when the
+                           roster has the optional admission_number column. An ID of another year is OTHER_COHORT, an
+                           unlisted one of the roster year UNKNOWN_USN.
   Usable USN               after safe normalisation, the text is a student ID in one of those two formats.
   Name check (partial)     when all the words of one name appear in the other (a surname or a middle name missing, or
                            an extra one) the result is PARTIAL: still a NAME_MISMATCH to review, but told apart from a
@@ -92,6 +92,7 @@ class RosterEntry:
     admission_year: int
     source_lines: list[int]                  # CSV line numbers (header = line 1) this student was read from
     original: dict[str, str]                 # the first source row's values exactly as written
+    admission_number: str | None = None      # from the optional admission_number column
 
 
 @dataclass
@@ -107,6 +108,11 @@ class Roster:
     students: dict[str, RosterEntry]
     problems: list[RosterProblem]
     stats: dict
+    by_admission_number: dict[str, str] = field(default_factory=dict)     # admission number -> key in `students`
+
+    def find(self, student_id: str) -> RosterEntry | None:
+        """The student with this USN or admission number."""
+        return self.students.get(student_id) or self.students.get(self.by_admission_number.get(student_id, ""))
 
     def departments(self) -> dict[str, int]:
         return dict(sorted(Counter(s.program_id for s in self.students.values()).items()))
@@ -138,7 +144,6 @@ def _load(f, admission_year: int) -> Roster:
     if missing:
         raise RosterError(f"The roster is missing required column(s): {', '.join(missing)}.")
     reader.fieldnames = header
-    prefix = f"1RV{admission_year % 100:02d}"
     problems: list[RosterProblem] = []
     rows_by_usn: dict[str, list[tuple[int, dict, dict]]] = defaultdict(list)
     total = 0
@@ -147,11 +152,12 @@ def _load(f, admission_year: int) -> Roster:
         original = {c: raw.get(c) or "" for c in REQUIRED_COLUMNS}
         usn = clean(original["usn"]).replace(" ", "").upper()
         values = {"usn": usn, "name": clean(original["name"]), "program_id": clean(original["program_id"]),
-                  "admission_year": clean(original["admission_year"])}
+                  "admission_year": clean(original["admission_year"]),
+                  "admission_number": clean(raw.get("admission_number")).replace(" ", "").upper()}
         bad = []
         if not usn:
             bad.append(RosterProblem(line, "MISSING_USN", "usn"))
-        elif not usn.startswith(prefix):
+        elif id_year(usn)[1] != admission_year and not usn.startswith(f"1RV{admission_year % 100:02d}"):
             bad.append(RosterProblem(line, "INVALID_USN_PREFIX", "usn"))
         if not values["name"]:
             bad.append(RosterProblem(line, "MISSING_NAME", "name"))
@@ -175,7 +181,7 @@ def _load(f, admission_year: int) -> Roster:
         duplicate_rows += len(rows) - 1
         line, values, original = rows[0]
         students[usn] = RosterEntry(usn, values["name"], values["program_id"], admission_year,
-                                    [ln for ln, _, _ in rows], original)
+                                    [ln for ln, _, _ in rows], original, values["admission_number"] or None)
     valid_rows = sum(len(r) for r in rows_by_usn.values())
     stats = {"total_rows": total, "valid_rows": valid_rows, "invalid_rows": total - valid_rows,
              "unique_usns": len(students), "duplicate_rows": duplicate_rows, "conflicting_usns": conflicting,
@@ -183,7 +189,9 @@ def _load(f, admission_year: int) -> Roster:
              "departments": len({s.program_id for s in students.values()}),
              "problems_by_kind": dict(sorted(Counter(p.code for p in problems).items()))}
     problems.sort(key=lambda p: p.line)
-    return Roster(admission_year, students, problems, stats)
+    numbers = Counter(s.admission_number for s in students.values() if s.admission_number)
+    return Roster(admission_year, students, problems, stats,
+                  {s.admission_number: s.usn for s in students.values() if numbers.get(s.admission_number) == 1})
 
 
 # --- names ------------------------------------------------------------------------------------------------------------
@@ -259,6 +267,19 @@ def confusion_candidates(usn: str, students: dict[str, RosterEntry]) -> list[tup
     return out
 
 
+_SKELETON = str.maketrans({"O": "0", "D": "0", "Q": "0", "U": "0", "I": "1", "L": "1", "T": "1", "J": "1", "|": "1", "7": "1",
+                           "Z": "2", "A": "4", "S": "5", "G": "6", "B": "8"})
+
+
+def suggest_students(ids: list[str], registered: dict[str, str]) -> dict[str, list[str]]:
+    """{ID read: registered IDs it may be a misreading of}, for the Dean's review. `registered` holds every known ID.
+    The same rule as confusion_candidates; grouping by "what confusable characters collapse to" keeps it fast."""
+    index: dict[str, dict] = defaultdict(dict)
+    for known in registered:
+        index[known.translate(_SKELETON)][known] = None
+    return {i: [c for c, _ in confusion_candidates(i, index.get(i.translate(_SKELETON), {}))] for i in ids}
+
+
 # --- matching ---------------------------------------------------------------------------------------------------------
 
 @dataclass
@@ -306,9 +327,9 @@ def match_rows(rows: list[OcrRow], roster: Roster, program_id: str | None = None
         m.id_format, m.admission_year_read = id_year(usn)
         if usn is None or not re.search(r"[A-Z0-9]", usn):
             m.category, m.normalized_usn = MISSING_USN, None
-        elif usn in roster.students:
+        elif student := roster.find(usn):
             m.category = NORMALIZED if rules else EXACT
-            _attach(m, roster.students[usn], program_id)
+            _attach(m, student, program_id)
         elif candidates := confusion_candidates(usn, roster.students):
             m.category = POSSIBLE_OCR_ERROR
             m.candidates = sorted(({"usn": c, "name": roster.students[c].name,

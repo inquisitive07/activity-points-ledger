@@ -7,6 +7,7 @@ import { formatDate, formatDateTime, formatPoints, statusLabel } from '../utils/
 import { Page, Card, Table, row, Loading, ErrorState, Notice, FilterBar, SearchInput, Pager, usePaged, GHOST_SM, INPUT, LINK, SELECTED } from '../components/ui.jsx';
 import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
 import { Drawer, DrawerSection } from '../components/Drawer.jsx';
+import { SearchSelect } from '../components/SearchSelect.jsx';
 import { DocumentList } from '../components/Documents.jsx';
 import { RequestCell, RequestEvent, RequestFacts, RequestStage, RequestTimeline, ReviewPanel, StudentCell, requestEventText, useRequestReview } from '../components/Review.jsx';
 import { REQUEST_TYPES } from '../domain.js';
@@ -166,10 +167,8 @@ export default function DeanClaims() {
               <option value="">All request types</option>
               {REQUEST_TYPES.map((t) => <option key={t} value={t}>{statusLabel(t)}</option>)}
             </select>
-            <select className={`${INPUT} w-full sm:w-44`} value={club} onChange={(e) => setClub(e.target.value)} aria-label="Club">
-              <option value="">All clubs</option><option value="none">Non-club events</option>
-              {(clubs.data || []).map((c) => <option key={c.club_id} value={c.club_id}>{c.club_name}</option>)}
-            </select>
+            <SearchSelect className="w-full sm:w-56" value={club} onChange={setClub} label="Club"
+              options={[{ value: '', label: 'All clubs' }, { value: 'none', label: 'Non-club events' }, ...(clubs.data || []).map((c) => ({ value: c.club_id, label: c.club_name }))]} />
             <select className={`${INPUT} w-full sm:w-52`} value={eventId} onChange={(e) => setEventId(e.target.value)} aria-label="Event">
               <option value="">All events</option>
               {(events.data || []).map((e) => <option key={e.event_id} value={e.event_id}>{e.event_name} ({e.academic_year})</option>)}

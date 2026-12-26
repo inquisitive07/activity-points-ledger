@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Start the whole project: database, API and website. Safe to run as often as you like; it never deletes data.
+#   ./start.sh            start everything, then open http://localhost:5173 (Ctrl+C stops the website only)
+#   ./start.sh --build    also rebuild the API image (after changing requirements*.txt or the Dockerfile)
+#   ./stop.sh             stop everything, keeping all data
+set -euo pipefail
+cd "$(dirname "$0")"
+ROOT=$PWD
+say()  { printf '\n==> %s\n' "$1"; }
+die()  { printf '\nERROR: %s\n' "$1" >&2; exit 1; }
+[ $# -eq 0 ] || [ "$1" = --build ] || die "unknown option '$1' (only --build)"
+
+command -v docker >/dev/null || die "Docker is not installed. Get Docker Desktop from https://www.docker.com"
+command -v npm >/dev/null || die "Node.js is not installed. Get it from https://nodejs.org"
+
+say "Docker"
+if ! docker info >/dev/null 2>&1; then
+  [ "$(uname)" = Darwin ] && open -a Docker
+  printf 'waiting for Docker Desktop'
+  for _ in $(seq 90); do docker info >/dev/null 2>&1 && break; printf '.'; sleep 2; done; echo
+  docker info >/dev/null 2>&1 || die "Docker did not start. Open Docker Desktop, wait until it is running, and try again."
+fi
+echo "running"
+
+say "Settings"
+new_env() {                                       # template -> private env file with its own random JWT secret
+  [ -f "$2" ] && return
+  (umask 077; sed "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" "$1" > "$2"); echo "created $2"
+}
+new_env vtu-backend/.env.example vtu-backend/.env
+new_env vtu-backend/.env.frontend.example vtu-backend/.env.frontend
+[ -f vtu-ledger/.env ] || { cp vtu-ledger/.env.example vtu-ledger/.env; echo "created vtu-ledger/.env"; }
+echo "ok"
+
+cd vtu-backend
+COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"
+
+say "Database"
+$COMPOSE up -d --wait db
+psql() { $COMPOSE exec -T db psql -U vtu -v ON_ERROR_STOP=1 "$@"; }
+if [ "$(psql -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname = 'vtu_ledger_frontend'")" != 1 ]; then
+  psql -d postgres -c 'CREATE DATABASE vtu_ledger_frontend'
+fi
+
+say "API"
+if [ "${1:-}" = --build ] || ! docker image inspect vtu-backend-api >/dev/null 2>&1; then
+  echo "building the image (the first time takes several minutes)"
+  $COMPOSE build api
+fi
+$COMPOSE up -d --no-deps api-frontend             # applies pending migrations, then starts
+printf 'waiting for http://localhost:8002/health'
+for _ in $(seq 90); do curl -fs -m 5 -o /dev/null http://localhost:8002/health && break; printf '.'; sleep 2; done; echo
+curl -fs -m 5 -o /dev/null http://localhost:8002/health || {
+  $COMPOSE logs --tail 40 api-frontend; die "The API did not become healthy. Its last log lines are above."; }
+$COMPOSE exec -T api-frontend python scripts/seed_frontend.py      # demo data, only into an empty database
+./scripts/check_demo_env.sh || die "The checks above failed."
+
+say "Website"
+cd "$ROOT/vtu-ledger"
+if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then npm install; fi
+if pid=$(lsof -tiTCP:5173 -sTCP:LISTEN 2>/dev/null | head -1) && [ -n "$pid" ]; then
+  if curl -s -m 5 http://localhost:5173 | grep -q '/src/main.jsx'; then
+    echo "already running at http://localhost:5173"; exit 0
+  fi
+  die "Port 5173 is used by another program (process $pid: $(ps -o comm= -p "$pid")). Close it and try again."
+fi
+echo "http://localhost:5173  (Ctrl+C stops the website; ./stop.sh stops the rest)"
+exec npm run dev -- --strictPort

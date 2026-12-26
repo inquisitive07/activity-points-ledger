@@ -23,8 +23,8 @@ SIGNATURE_NUMBERS = ["24.34"]
 STUDENTS = [
     ("Neha Patil", "1RV22CD033", "10"), ("Ishita Rao", "1RV22EC008", "10"), ("Karthik Bhat", "1RV23EI419", "7.5"),
     ("Aarav Sharma", "1RV22CS001", "15"), ("Diya Nair", "1RV22IS014", "5"),
-    ("Shyamal Laxman Hanabar", "1RV23ME041", "15"), ("M.Tejeswar Reddy", "1RV24CS066", "10"),
-    ("A P Vikas", "1RV22EC071", "12"), ("Vandana Pranavi A M", "1RV23IS052", "15"), ("Atreya A", "1RV24ET019", "10"),
+    ("Kushaal Raghav Benakur", "1RV23ME041", "15"), ("K.Lokeswar Naiduu", "1RV24CS066", "10"),
+    ("B K Tejus", "1RV22EC071", "12"), ("Sanjana Krithvi B N", "1RV23IS052", "15"), ("Omkara B", "1RV24ET019", "10"),
     ("Pallavi BG", "1RV22CS134", "15"), ("Dakshak Pradeep", "1RV23CV017", "12"), ("Rohan Das", "1RV22CS011", "5"),
 ]
 

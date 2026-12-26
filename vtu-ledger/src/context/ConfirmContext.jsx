@@ -16,6 +16,8 @@ const Ctx = createContext(null);
  *
  * Resolves to true when confirmed, false when cancelled. With `input: { label, required }` it asks for text and
  * resolves to the text or null. `input.validate(text)` may return an error message that keeps the dialog open.
+ * `choice: { label, options: [{ value, label }], initial, requiredMessage }` adds a required select; `run(text, choice)` and
+ * `input.validate(text, choice)` receive the chosen value.
  * With `acknowledge: { label, requiredMessage }` a checkbox must be ticked before confirming. `run` is awaited inside
  * the dialog, which shows a busy state and cannot be closed meanwhile; cancelling never calls `run`, so it never
  * sends a request.
@@ -36,16 +38,19 @@ export function ConfirmProvider({ children }) {
 const paragraphs = (body) => (typeof body === 'string' ? body.split('\n').filter(Boolean).map((p, i) => <p key={i}>{p}</p>) : body);
 
 function ConfirmDialog({ opts, resolve, onClose }) {
-  const { title, body, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone = 'primary', run, input, busyLabel, acknowledge, wide = false } = opts;
+  const { title, body, details, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone = 'primary', run, input, busyLabel, acknowledge, choice, wide = false } = opts;
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [value, setValue] = useState(input?.initial || '');
   const [error, setError] = useState('');
+  const [chosen, setChosen] = useState(choice?.initial || '');
+  const [choiceError, setChoiceError] = useState('');
   const [acked, setAcked] = useState(false);
   const [ackError, setAckError] = useState('');
   const panel = useRef(null);
   const cancelRef = useRef(null);
   const inputRef = useRef(null);
+  const choiceRef = useRef(null);
   const id = useId();
 
   const cancel = () => {
@@ -53,7 +58,7 @@ function ConfirmDialog({ opts, resolve, onClose }) {
     resolve(input ? null : false);
     onClose();
   };
-  useFocusTrap(panel, true, { onEscape: cancel, initialFocus: input ? inputRef : cancelRef });
+  useFocusTrap(panel, true, { onEscape: cancel, initialFocus: choice ? choiceRef : input ? inputRef : cancelRef });
   useScrollLock(true);
 
   const accept = async (e) => {
@@ -61,12 +66,13 @@ function ConfirmDialog({ opts, resolve, onClose }) {
     if (busy) return;
     const text = value.trim();
     if (input?.required && !text) { setError(input.requiredMessage || 'This field is required.'); inputRef.current?.focus(); return; }
-    const invalid = input?.validate?.(text);
+    if (choice && !chosen) { setChoiceError(choice.requiredMessage || 'Choose an option.'); return; }
+    const invalid = input?.validate?.(text, chosen);
     if (invalid) { setError(invalid); inputRef.current?.focus(); return; }
     if (acknowledge && !acked) { setAckError(acknowledge.requiredMessage || 'Tick the box to confirm.'); return; }
     if (run) {
       setBusy(true);
-      try { await run(input ? text : undefined); } catch (err) { toast(err); }
+      try { await run(input ? text : undefined, chosen); } catch (err) { toast(err); }
     }
     resolve(input ? text : true);
     onClose();
@@ -87,6 +93,16 @@ function ConfirmDialog({ opts, resolve, onClose }) {
               {paragraphs(body)}
               {details?.length > 0 && <ul className="list-disc space-y-1 pl-5">{details.map((d, i) => <li key={i}>{d}</li>)}</ul>}
             </div>
+            {choice && (
+              <label className="mt-4 block">
+                <span className="block text-xs font-medium text-ink/80">{choice.label}</span>
+                <select ref={choiceRef} className={`${INPUT} mt-1.5`} value={chosen} disabled={busy} aria-invalid={!!choiceError} onChange={(e) => { setChosen(e.target.value); setChoiceError(''); setError(''); }}>
+                  <option value="">Choose…</option>
+                  {choice.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+                {choiceError && <span role="alert" className="mt-1 block text-xs text-err">{choiceError}</span>}
+              </label>
+            )}
             {input && (
               <label className="mt-4 block">
                 <span className="block text-xs font-medium text-ink/80">{input.label}</span>

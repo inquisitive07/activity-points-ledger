@@ -47,12 +47,13 @@ from app.models import (AuditLog, Club, Document, DocumentStatus, DocumentType, 
                         PointRequest, RequestType, Role, Student, UserAccount, ValidationStatus)
 from app.ocr.pipeline import BATCH_FIELDS
 from app.ocr.validation import (IDENTITY_ISSUES, MAX_POINTS, OPEN, batch_warnings, confirm_mode, issue_codes, issue_details,
-                                normalize_usn, override_reason_problem, reason_groups, reason_problem,
+                                override_reason_problem, reason_groups, reason_problem,
                                 unacknowledged_warnings, validate_records)
 from app.permissions import not_found
 from app.services import documents as docs
 from app.services import request_workflow as wf
 from app.services.request_workflow import active_award
+from app.student_ids import find_student, normalize_id
 
 V = ValidationStatus
 IN_FLIGHT = (OcrBatchStatus.QUEUED, OcrBatchStatus.PROCESSING)
@@ -310,10 +311,10 @@ def correct(db: Session, user: UserAccount, record_id: int, changes: dict,
     record, batch = _reviewable(db, record_id)
     _require_open(record, "correct")
     if "matched_student_usn" in changes and changes["matched_student_usn"] is not None:
-        usn = normalize_usn(changes["matched_student_usn"])
-        if db.scalar(select(Student.usn).where(Student.usn == usn)) is None:
-            raise HTTPException(422, f"No student has the USN {usn}")
-        changes["matched_student_usn"] = usn
+        student = find_student(db, changes["matched_student_usn"])           # a USN or an admission number
+        if student is None:
+            raise HTTPException(422, f"No student has the USN {normalize_id(changes['matched_student_usn'])}")
+        changes["matched_student_usn"] = student.usn
     if changes.get("extracted_points") is not None:
         changes["extracted_points"] = changes["extracted_points"].quantize(Decimal("0.01"))
     diff = {k: v for k, v in changes.items() if getattr(record, k) != v}
@@ -329,7 +330,7 @@ def correct(db: Session, user: UserAccount, record_id: int, changes: dict,
 
 
 RESOLVE_HINT = {c: "Select the matched student (Edit) if you can identify them"
-                for c in ("MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE")}
+                for c in ("MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE", "NOT_MATCHED_YET")}
 RESOLVE_HINT.update({"MISSING_POINTS": "Enter the points (Edit)", "INVALID_POINTS": "Enter the points (Edit)",
                      "DUPLICATE_ROW": "Dismiss or correct the other row of this student first",
                      "POSSIBLE_DUPLICATE_AWARD": "Dismiss this record or handle it as a correction request"})
@@ -412,16 +413,20 @@ def _confirm_decision(db: Session, user: UserAccount, record: OcrRecord, batch: 
                          "acknowledged_by": user.email}}
 
 
-def dismiss(db: Session, user: UserAccount, record_id: int, comment: str | None,
+def dismiss(db: Session, user: UserAccount, record_id: int, reason: str, comment: str | None,
             request: Request | None = None) -> OcrRecord:
+    """Reject a record, with a reason. A CONFIRMED record can be rejected directly: nothing is awarded yet."""
+    from app.services.ocr_review import dismissal
     _require_dean(user)
+    why = dismissal(reason, comment)
     record, batch = _reviewable(db, record_id)
-    _require_open(record, "dismiss")
+    if record.validation_status == V.DISMISSED:
+        raise HTTPException(409, "Record is already DISMISSED")
     old = snapshot(record, *RECORD_FIELDS)
     record.validation_status = V.DISMISSED
     db.flush()
     others = _revalidate(db, batch, record.ocr_record_id)
-    _audit_review(db, user, "OCR_RECORD_DISMISSED", record, old, others, request, comment=comment)
+    _audit_review(db, user, "OCR_RECORD_DISMISSED", record, old, others, request, **why)
     return record
 
 
@@ -659,7 +664,24 @@ def bulk_confirm(db: Session, user: UserAccount, batch_id: int, record_ids: list
 
 # --- ledger commit (CP5) ----------------------------------------------------------------------------------------
 
-def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request | None = None) -> dict:
+def awardable(db: Session, user: UserAccount, batch: OcrBatch) -> tuple[Document, Event]:
+    """The signed list and its event, locked, if awards may be written from them now."""
+    doc = docs.get_visible(db, user, batch.document_id, lock="share")
+    if doc.document_type != DocumentType.SIGNED_POINT_LIST:
+        raise HTTPException(422, f"Only signed point lists can be committed; this document is a {doc.document_type}")
+    if doc.document_status != DocumentStatus.ACTIVE:
+        raise HTTPException(409, f"The signed list is {doc.document_status}; only an ACTIVE document can be committed")
+    if doc.event_id is None:
+        raise HTTPException(422, "The signed list is not tagged to an event, so its records cannot be awarded")
+    event = db.scalar(select(Event).where(Event.event_id == doc.event_id).with_for_update(read=True))
+    if event.event_status == EventStatus.DRAFT:
+        raise HTTPException(409, f"'{event.event_name}' is still a DRAFT event; publish it before awarding points")
+    require_event_acknowledged(db, batch)
+    return doc, event
+
+
+def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request | None = None,
+                 acknowledged_points: list[Decimal] | None = None) -> dict:
     """Turn a fully reviewed batch's CONFIRMED records into official BULK_APPROVAL awards (CLAUDE.md 4.1, 4.6, 12).
 
     Runs inside the caller's write_transaction: the awards, their signed-list links, the MISSING_FROM_LIST
@@ -678,17 +700,7 @@ def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request
     if batch.status != OcrBatchStatus.REVIEW:
         raise HTTPException(409, f"Batch {batch_id} is {batch.status}; only a batch in REVIEW can be committed")
 
-    doc = docs.get_visible(db, user, batch.document_id, lock="share")
-    if doc.document_type != DocumentType.SIGNED_POINT_LIST:
-        raise HTTPException(422, f"Only signed point lists can be committed; this document is a {doc.document_type}")
-    if doc.document_status != DocumentStatus.ACTIVE:
-        raise HTTPException(409, f"The signed list is {doc.document_status}; only an ACTIVE document can be committed")
-    if doc.event_id is None:
-        raise HTTPException(422, "The signed list is not tagged to an event, so its records cannot be awarded")
-    event = db.scalar(select(Event).where(Event.event_id == doc.event_id).with_for_update(read=True))
-    if event.event_status == EventStatus.DRAFT:
-        raise HTTPException(409, f"'{event.event_name}' is still a DRAFT event; publish it before awarding points")
-    require_event_acknowledged(db, batch)
+    doc, event = awardable(db, user, batch)
     earlier = db.scalar(select(OcrBatch.ocr_batch_id).where(OcrBatch.document_id == doc.document_id,
                                                             OcrBatch.status == OcrBatchStatus.COMMITTED))
     if earlier is not None:
@@ -706,6 +718,28 @@ def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request
     if not confirmed:
         raise HTTPException(422, "No record is CONFIRMED; there is nothing to award")
 
+    from app.services.ocr_review import require_points_acknowledged
+    unusual: list[str] = []
+    result = {**write_awards(db, user, batch, doc, event, confirmed, request, before_writing=lambda: unusual.extend(
+                  require_points_acknowledged(confirmed, event, acknowledged_points))),
+              "records_confirmed": len(confirmed),
+              "records_dismissed": sum(r.validation_status == V.DISMISSED for r in records)}
+    batch.status = OcrBatchStatus.COMMITTED         # records and extracted_metadata are kept as they are
+    db.flush()
+    audit(db, user.email, "OCR_BATCH_COMMITTED", "ocr_batch", batch_id,
+          old_values={"status": OcrBatchStatus.REVIEW},
+          new_values={"status": OcrBatchStatus.COMMITTED, "document_id": doc.document_id,
+                      "event_id": event.event_id, "acknowledged_points": unusual, **result}, request=request)
+    return result
+
+
+def write_awards(db: Session, user: UserAccount, batch: OcrBatch, doc: Document, event: Event,
+                 confirmed: list[OcrRecord], request: Request | None, before_writing=None) -> dict:
+    """One BULK_APPROVAL award per CONFIRMED record, its link to the signed list, the MISSING_FROM_LIST resolutions and
+    the audit entries. Every condition is checked again here, under locks; any problem raises and nothing is written.
+    before_writing: a last check of the caller's, run once nothing else stands in the way.
+    Used by the commit and by the late awards of a committed list (services/ocr_review.award_late)."""
+    batch_id = batch.ocr_batch_id
     usns = sorted({r.matched_student_usn for r in confirmed if r.matched_student_usn})
     students = {s.usn: s for s in db.scalars(select(Student).where(Student.usn.in_(usns)).order_by(Student.usn)
                                              .with_for_update(read=True))}
@@ -721,6 +755,8 @@ def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request
     problems = _commit_problems(confirmed, students, awarded, event)
     if problems:
         raise HTTPException(409, "The batch cannot be committed; nothing was awarded: " + "; ".join(problems))
+    if before_writing:
+        before_writing()
 
     now, today = _now(), date.today()
     ledger_ids, resolved = [], []
@@ -740,18 +776,8 @@ def commit_batch(db: Session, user: UserAccount, batch_id: int, request: Request
         ledger_ids.append(award.ledger_id)
         resolved += wf.resolve_missing_from_list(db, user, award.usn, event.event_id, ledger_id=award.ledger_id,
                                                  ocr_batch_id=batch_id, request=request)
-
-    result = {"awards_created": len(ledger_ids), "ledger_ids": ledger_ids,
-              "requests_resolved": len(resolved), "resolved_request_ids": [q.request_id for q in resolved],
-              "records_confirmed": len(confirmed),
-              "records_dismissed": sum(r.validation_status == V.DISMISSED for r in records)}
-    batch.status = OcrBatchStatus.COMMITTED         # records and extracted_metadata are kept as they are
-    db.flush()
-    audit(db, user.email, "OCR_BATCH_COMMITTED", "ocr_batch", batch_id,
-          old_values={"status": OcrBatchStatus.REVIEW},
-          new_values={"status": OcrBatchStatus.COMMITTED, "document_id": doc.document_id,
-                      "event_id": event.event_id, **result}, request=request)
-    return result
+    return {"awards_created": len(ledger_ids), "ledger_ids": ledger_ids,
+            "requests_resolved": len(resolved), "resolved_request_ids": [q.request_id for q in resolved]}
 
 
 def _commit_problems(confirmed: list[OcrRecord], students: dict, awarded: set, event: Event) -> list[str]:

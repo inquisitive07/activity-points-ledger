@@ -5,15 +5,21 @@ import { useConfirm } from '../context/ConfirmContext.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../hooks/useApi.js';
 import { formatPoints, statusLabel } from '../utils/format.js';
-import { Page, Card, Field, Badge, Table, row, Loading, ErrorState, FilterBar, SearchInput, Pager, usePaged, BTN, GHOST_SM, INPUT, SELECTED } from '../components/ui.jsx';
+import { Page, Card, Field, Badge, Table, row, Loading, ErrorState, FilterBar, SearchInput, Pager, usePaged, BTN, GHOST_SM, INPUT, SELECTED, StudentIds } from '../components/ui.jsx';
 import { Tabs, TabPanel, useTabParam } from '../components/Tabs.jsx';
 import { DrawerSection } from '../components/Drawer.jsx';
+import { useRevokeAward } from '../components/useRevokeAward.jsx';
 import { StudentDrawer } from '../components/StudentDetail.jsx';
 import StudentImport from '../components/StudentImport.jsx';
 import ProgramMappings from '../components/ProgramMappings.jsx';
-import { SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
+import { AdmissionYearFilter, SemesterFilter, semesterColumn, semesterLabel, useStudentFilters } from '../components/StudentFilters.jsx';
 
 const STUDENT_STATUSES = ['ACTIVE', 'GRADUATED', 'INACTIVE', 'ARCHIVED'];
+
+function RevokeButton({ award, student, onDone }) {
+  const revoke = useRevokeAward(onDone);
+  return <button type="button" className={GHOST_SM} onClick={() => revoke({ ...award, student: `${student.name} (${student.usn})` })}>Revoke…</button>;
+}
 
 /** Dean-only lifecycle change (POST /students/{usn}/status). Records are never deleted. */
 function StatusChange({ student, onChanged }) {
@@ -73,6 +79,43 @@ function StatusChange({ student, onChanged }) {
   );
 }
 
+const AWAITING_USN = /^RVCE/;
+
+/** Dean only: replace the admission number a student is registered under by the USN that VTU issued. */
+function AssignUsn({ student, onAssigned }) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [usn, setUsn] = useState('');
+  const [error, setError] = useState('');
+  const submit = async (e) => {
+    e.preventDefault();
+    const next = usn.replace(/\s+/g, '').toUpperCase();
+    if (!/^1RV\d{2}[A-Z]{2}\d{3}$/.test(next)) { setError('Enter the official USN, like 1RV25CS401.'); return; }
+    await confirm({
+      title: `Assign ${next} to ${student.name}?`,
+      body: `The student is registered as ${student.usn}. From now on ${next} is their USN.`,
+      details: ['Their points, requests, documents and login stay with them.', `${student.usn} keeps working for sign-in, search and signed lists.`, 'An official USN cannot be changed here afterwards, so check it against the VTU list.'],
+      confirmLabel: 'Assign USN',
+      run: async () => {
+        try {
+          const out = await api.post(`/students/${encodeURIComponent(student.usn)}/assign-usn`, { new_usn: next });
+          toast(`${out.name} now has the USN ${out.usn}.`);
+          onAssigned(out);
+        } catch (err) { setError(err.message); toast(err); }
+      },
+    });
+  };
+  return (
+    <form onSubmit={submit} className="flex flex-wrap items-end gap-3" noValidate>
+      <Field label="USN issued by VTU" className="w-56" error={error}>
+        <input className={`${INPUT} font-mono`} maxLength={20} value={usn} onChange={(e) => { setUsn(e.target.value); setError(''); }} placeholder="1RV25CS401" />
+      </Field>
+      <button type="submit" className={BTN} disabled={!usn.trim()}>Assign USN</button>
+      <p className="w-full text-xs text-mute">This student is registered under their admission number.</p>
+    </form>
+  );
+}
+
 function Directory({ departments, reloadKey, onChanged }) {
   const [params, setParams] = useSearchParams();
   const department = params.get('department') || '';
@@ -88,8 +131,9 @@ function Directory({ departments, reloadKey, onChanged }) {
   return (
     <Card>
       <FilterBar className="mb-4">
-        <SearchInput value={f.q} onChange={f.setQ} placeholder="Search name or USN…" label="Search students" />
+        <SearchInput value={f.q} onChange={f.setQ} placeholder="Name, USN or admission number…" label="Search students" />
         <SemesterFilter value={f.semester} onChange={f.setSemester} />
+        <AdmissionYearFilter value={f.year} onChange={f.setYear} />
         <select className={`${INPUT} w-full sm:w-64`} value={department} onChange={(e) => setParam('department', e.target.value)} aria-label="Department">
           <option value="">All departments</option>
           {(departments.data || []).map((d) => <option key={d.department_code} value={d.department_code}>{d.department_code} · {d.department_name} ({d.students})</option>)}
@@ -102,7 +146,7 @@ function Directory({ departments, reloadKey, onChanged }) {
           <Table cols={['Student', { label: 'Dept', className: 'hidden sm:table-cell' }, { ...semesterColumn(f.order, f.cycleOrder), className: 'hidden md:table-cell' }, { label: 'Entry', className: 'hidden lg:table-cell' }, { label: 'Status', className: 'hidden sm:table-cell' }, 'Points', { label: '', key: 'a' }]}
             empty={f.filtered || department ? 'No students match these filters.' : 'No students found.'}
             rows={paged.shown.map((s) => row(s.usn, [
-              <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><div className="font-mono text-xs text-mute">{s.usn}</div></div>,
+              <div className="min-w-[9rem]"><div className="font-medium text-ink">{s.name}</div><StudentIds s={s} /></div>,
               s.department_code,
               s.current_semester == null ? <span className="text-xs text-mute">{semesterLabel(null)}</span> : s.current_semester,
               statusLabel(s.entry_type),
@@ -114,12 +158,18 @@ function Directory({ departments, reloadKey, onChanged }) {
           <Pager paged={paged} noun="students" />
         </>
       )}
-      <StudentDrawer usn={selected} onClose={() => setParam('usn', null)} departmentName={deptName}>
-        {(s, refresh) => (
+      <StudentDrawer usn={selected} onClose={() => setParam('usn', null)} departmentName={deptName}
+        ledgerAction={(l, s, refresh) => l.status === 'ACTIVE' && <RevokeButton award={l} student={s} onDone={() => { refresh(); reload(); onChanged(); }} />}>
+        {(s, refresh) => (<>
+          {AWAITING_USN.test(s.usn) && (
+            <DrawerSection title="Official USN">
+              <AssignUsn key={s.usn} student={s} onAssigned={(out) => { setParam('usn', out.usn); reload(); }} />
+            </DrawerSection>
+          )}
           <DrawerSection title="Student status">
             <StatusChange key={`${s.usn}-${s.student_status}`} student={s} onChanged={() => { refresh(); reload(); onChanged(); }} />
           </DrawerSection>
-        )}
+        </>)}
       </StudentDrawer>
     </Card>
   );

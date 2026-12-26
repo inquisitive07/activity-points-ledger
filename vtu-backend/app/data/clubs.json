@@ -1,0 +1,59 @@
+{
+  "_about": [
+    "Clubs of RV College of Engineering, for scripts/import_clubs.py. Compiled 2026-12-26 from search results quoting",
+    "rvce.edu.in (Innovative Teams, Cultural Teams, 2025-26 and 2026-27 handbooks). It may be incomplete: the project",
+    "owner reviews it before --apply. 'renames' turns a demo club into the real one, keeping its events, requests,",
+    "awards and logins. A club may have an 'email'; none is invented here."
+  ],
+  "renames": [
+    {
+      "from": "Robotics Club",
+      "to": "Astra Robotics"
+    },
+    {
+      "from": "Cultural Club",
+      "to": "Cultural Activity Team (CAT)"
+    },
+    {
+      "from": "NSS Unit",
+      "to": "NSS"
+    }
+  ],
+  "clubs": [
+    {"name": "Ashwa Mobility Foundation", "group": "Technical"},
+    {"name": "Astra Robotics", "group": "Technical"},
+    {"name": "Coding Club", "group": "Technical"},
+    {"name": "Team Garuda", "group": "Technical"},
+    {"name": "Project Jatayu", "group": "Technical"},
+    {"name": "Team Antariksh", "group": "Technical"},
+    {"name": "Team Chimera", "group": "Technical"},
+    {"name": "Team Helios Racing", "group": "Technical"},
+    {"name": "Team Vyoma", "group": "Technical"},
+    {"name": "Team Krushi", "group": "Technical"},
+    {"name": "Team Dhruva", "group": "Technical"},
+    {"name": "Team Hydra", "group": "Technical", "note": "Only on older pages; may be inactive."},
+    {"name": "Frequency Club", "group": "Technical"},
+    {"name": "RVCE Ham Club", "group": "Technical"},
+    {"name": "Solar Car Team", "group": "Technical", "note": "Only on older pages; may be inactive."},
+    {"name": "Anoraniya", "group": "Technical"},
+    {"name": "Accelerate Club", "group": "Technical"},
+    {"name": "Chitrak", "group": "Technical"},
+    {"name": "Entrepreneurship Cell", "group": "Entrepreneurship", "note": "Also listed as EDC Cell and E-Cell; assumed to be one club."},
+    {"name": "Cultural Activity Team (CAT)", "group": "Cultural"},
+    {"name": "Alaap", "group": "Cultural"},
+    {"name": "RAAG", "group": "Cultural"},
+    {"name": "Footprints", "group": "Cultural"},
+    {"name": "Evoke", "group": "Cultural"},
+    {"name": "CARV", "group": "Cultural"},
+    {"name": "F/6.3 Photography", "group": "Cultural"},
+    {"name": "CubeX", "group": "Cultural"},
+    {"name": "DebSoc", "group": "Cultural"},
+    {"name": "QuizCorp", "group": "Cultural"},
+    {"name": "TEDxRVCE", "group": "Cultural"},
+    {"name": "Kannada Sangha", "group": "Cultural"},
+    {"name": "NSS", "group": "Service"},
+    {"name": "NCC", "group": "Service"},
+    {"name": "Rotaract Club", "group": "Service"},
+    {"name": "IEEE RVCE", "group": "Professional"}
+  ]
+}

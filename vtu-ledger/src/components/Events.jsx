@@ -14,6 +14,7 @@ import { useParam } from '../hooks/useParam.js';
 import { formatDate, formatPoints, formatTime, safeHttpUrl, statusLabel } from '../utils/format.js';
 import { Field, Badge, Table, row, FileAttachments, AttachmentResults, Card, FilterBar, SearchInput, Loading, ErrorState, Pager, usePaged, BTN, BTN_SM, GHOST, GHOST_SM, INPUT, LINK, SELECTED } from './ui.jsx';
 import { Drawer, DrawerSection } from './Drawer.jsx';
+import { SearchSelect } from './SearchSelect.jsx';
 import { DocumentList } from './Documents.jsx';
 
 export const EVENT_STATUSES = ['DRAFT', 'PUBLISHED', 'COMPLETED', 'CLOSED'];
@@ -266,10 +267,8 @@ export function EventsWorkspace({ title, sub, createLabel, createTitle, showClub
             {years.map((y) => <option key={y} value={y}>{y}</option>)}
           </select>
           {showClub && (
-            <select className={`${INPUT} w-full sm:w-48`} value={club} onChange={(e) => setClub(e.target.value)} aria-label="Organiser">
-              <option value="">All organisers</option><option value="none">Non-club events</option>
-              {(clubs.data || []).map((c) => <option key={c.club_id} value={c.club_id}>{c.club_name}</option>)}
-            </select>
+            <SearchSelect className="w-full sm:w-56" value={club} onChange={setClub} label="Organiser"
+              options={[{ value: '', label: 'All organisers' }, { value: 'none', label: 'Non-club events' }, ...(clubs.data || []).map((c) => ({ value: c.club_id, label: c.club_name }))]} />
           )}
         </FilterBar>
         {error && <ErrorState error={error} onRetry={reload} />}

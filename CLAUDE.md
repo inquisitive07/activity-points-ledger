@@ -591,6 +591,9 @@ student.
 
   `student_status`     `VARCHAR(20)`     NOT NULL, CHECK                 Student lifecycle
                                                                          status
+
+  `admission_number`   `VARCHAR(20)`     NULL, UNIQUE                    College admission
+                                                                         number; see 18.5
   -----------------------------------------------------------------------------------------
 
 Defined `entry_type` values: - `REGULAR` - `LATERAL`
@@ -615,7 +618,8 @@ STUDENT(
     entry_type NOT NULL CHECK,
     admission_year NOT NULL,
     current_semester CHECK NULL,
-    student_status NOT NULL CHECK
+    student_status NOT NULL CHECK,
+    admission_number UNIQUE NULL
 )
 ```
 
@@ -2293,7 +2297,7 @@ lowercase singular (`student`, `user_account`, ...). Status domains are
   `USER_ACCOUNT.account_status`    `ACTIVE`, `DISABLED`
   `EVENT.event_status`             `DRAFT`, `PUBLISHED`, `COMPLETED`, `CLOSED`
   `DOCUMENT.document_status`       `ACTIVE`, `ARCHIVED`, `DELETED` (soft deletion)
-  `OCR_BATCH.status`               `QUEUED`, `PROCESSING`, `REVIEW`, `COMMITTED`, `FAILED`
+  `OCR_BATCH.status`               `QUEUED`, `PROCESSING`, `REVIEW`, `COMMITTED`, `FAILED`, `DISCARDED`
   `OCR_RECORD.validation_status`   `VALID`, `EXCEPTION`, `CONFIRMED`, `DISMISSED`
 
 Values already listed in Section 5 (entry types, student statuses,
@@ -2383,7 +2387,8 @@ they never define `INACTIVE` at all.
     form-prefill only and never creates an award. Lower priority than
     the main workflow.
 -   Uploads: PDF, JPEG and PNG only; maximum 10 MB.
--   Student import: seed data only for the MVP.
+-   Student import: by the Dean from a CSV, preview first. Students whose
+    college email is not known get `<id>@students.invalid`.
 
 **MVP infrastructure decisions**
 
@@ -2393,10 +2398,67 @@ they never define `INACTIVE` at all.
 -   MinIO / S3-compatible object storage is postponed. The MVP uses
     private local file storage behind a storage module so object storage
     can replace it later.
--   The API image is built for `linux/amd64` because PaddlePaddle
-    publishes Linux wheels for x86_64 only; on Apple Silicon it runs
-    under emulation. Fallback: run the API natively on macOS against the
-    Docker database.
+-   The API image is built for the machine's own architecture with
+    `paddlepaddle==3.2.2`, which has a Linux ARM (aarch64) wheel, so OCR
+    runs natively on Apple Silicon (approved 2026-12-26; replaces the
+    earlier `linux/amd64` image that ran under emulation).
+
+**Two student IDs (approved 2026-12-26)**
+
+-   A student may have an official VTU USN (`1RV24CS001`), a college
+    admission number (`RVCE24BCS001`), or both. Either one identifies the
+    student in login, search, OCR matching and import. Neither can be
+    computed from the other, so the pair is stored.
+-   Schema change: `STUDENT.admission_number VARCHAR(20) NULL UNIQUE`; the
+    four foreign keys to `STUDENT.usn` are `ON UPDATE CASCADE`. There are
+    still 14 tables (STUDENT now has 9 attributes).
+-   Until VTU issues the USN, `STUDENT.usn` holds the admission number.
+    The Dean then assigns the USN (audited); it is not changed afterwards.
+-   OCR: whichever ID on a row is registered decides the match. Two IDs of
+    two different students are an exception for the Dean. Unknown or
+    malformed IDs may show suggestions; nothing is matched from them.
+
+**Assumed semesters (approved 2026-12-26)**
+
+-   The college workbooks give no semester. Blank
+    `STUDENT.current_semester` values are filled once by
+    `scripts/fill_semesters.py`: 2 x (2026 - admission year) + 1, so 2025
+    is semester 3 and 2024 is semester 5, assuming the odd term.
+-   Lateral students follow the same rule (owner's choice).
+-   This is a one-time fill, not a derived column: `current_semester`
+    stays maintained data (5.3). Recorded values are never overwritten,
+    and `GRADUATED` and `ARCHIVED` students are skipped. The audit log
+    marks the fill as an assumption (`STUDENT_SEMESTERS_ASSUMED`).
+
+**OCR review and awarding actions (approved 2026-12-26)**
+
+-   `OCR_BATCH.status` gains `DISCARDED`: the Dean closes a reviewed list
+    without awarding it, with a reason. Terminal; records and file are kept.
+-   One-click accept counts as the reason for low confidence or a misread
+    ID, because the Dean decides beside the scanned row; it is audited with
+    what OCR read and what was chosen. A name mismatch, an inactive student
+    or a hand-picked student still needs a typed reason. Missing points,
+    duplicates and existing awards still block. Suggestions never match a
+    student by themselves.
+-   Rejecting (`DISMISSED`) needs a reason: not a participant, not
+    registered, duplicate, not eligible, wrong details, or other (comment
+    required). It works on confirmed records too, until the commit.
+-   Unusual point values (odd readings, rare on the list, above the event's
+    standard points) must be acknowledged before a commit.
+-   A committed list may later award the rows rejected as not registered,
+    once the student exists. The Dean checks each row; the one-active-award
+    rule applies. Nothing else on a committed list can change.
+-   The Dean can revoke an `ACTIVE` award with a reason (`REVOKED`); the row
+    stays. Refused while a correction request for that award is open.
+-   An event can be attached once to a list uploaded without one. A row OCR
+    missed can be added by the Dean with a reason; OCR's own fields stay
+    empty. Decisions and reasons are kept in `AUDIT_LOG`; no column was added.
+
+**Clubs (approved 2026-12-26)**
+
+-   The real clubs are listed in `vtu-backend/app/data/clubs.json`. Demo
+    clubs are renamed in place, keeping their events, requests, awards and
+    logins. Club Lead accounts are created only for clubs the owner names.
 
 ------------------------------------------------------------------------
 

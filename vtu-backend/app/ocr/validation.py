@@ -6,21 +6,24 @@ event/club names found in the document are reported as suggestions. Every proble
 validation_message; a record with no problems is VALID, otherwise EXCEPTION.
 
 PROPOSED IMPLEMENTATION DECISIONS (not source requirements; awaiting project-owner approval):
-  USN syntax      the approved formats in app/ocr/usn_policy.py (today only 1RV + 2-digit year + 2-letter department
-                  + 3-digit serial, e.g. 1RV22CS001). That module is the only place the format is defined.
+  USN syntax      the approved formats in app/ocr/usn_policy.py (VTU USN such as 1RV22CS001, admission number such as
+                  RVCE25BCS067; approved 2026-12-26). That module is the only place the formats are defined.
+  Two IDs         a row may carry a USN, an admission number or both; whichever is registered identifies the student
+                  (app/student_ids.py). Two IDs of two different students are a conflict for the Dean, never a choice.
   LOW_CONFIDENCE  0.90: a row read with lower confidence is an exception and its USN is never matched automatically.
   Name match      case, accents, punctuation and word order are ignored; any other difference is a mismatch.
 """
 import re
 import unicodedata
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (Club, Event, LedgerStatus, OcrRecord, PointLedger, Student, StudentStatus, ValidationStatus)
 from app.ocr.association import appears_in, compare, extract_candidates, name_key, strong_club
+from app.student_ids import find_students, normalize_id
 from app.ocr.usn_policy import OFFICIAL_1RV, examples, usn_format_ok  # noqa: F401  (usn_format_ok re-exported)
 
 USN_PATTERN = OFFICIAL_1RV.pattern          # kept for existing imports; the policy lives in app/ocr/usn_policy.py
@@ -36,9 +39,11 @@ OPEN = (ValidationStatus.VALID, ValidationStatus.EXCEPTION)
 ISSUE_PREFIXES = (
     ("Unexpected row structure", "UNEXPECTED_STRUCTURE"),
     ("Selected student", "SELECTED_STUDENT_DIFFERS"),
+    ("Conflicting IDs", "CONFLICTING_IDS"),
     ("Missing USN", "MISSING_USN"),
     ("Invalid USN format", "INVALID_USN"),
     ("USN ", "UNMATCHED_LOW_CONFIDENCE"),
+    ("Not matched yet", "NOT_MATCHED_YET"),
     ("Unknown USN", "UNKNOWN_USN"),
     ("Missing name", "MISSING_NAME"),
     ("Name mismatch", "NAME_MISMATCH"),
@@ -58,7 +63,9 @@ ISSUE_PREFIXES = (
 # Which issues the Dean may confirm over (an explicit, reasoned, audited override) and which must be resolved first,
 # because confirming over them could create an invalid or wrong official award. Every code is classified here; a code
 # missing from both sets is treated as blocking (services/ocr.confirm), so a new issue is never silently overridable.
+#   NOT_MATCHED_YET            the ID is registered now: re-check the list, or select the student
 #   MISSING_USN, INVALID_USN, UNKNOWN_USN, UNMATCHED_LOW_CONFIDENCE  no student is matched: select the student (Edit)
+#   CONFLICTING_IDS            the USN and the admission number belong to two different students: select the right one
 #   MISSING_POINTS, INVALID_POINTS                                    no valid points value: correct it (Edit)
 #   DUPLICATE_ROW              the same student appears again in this batch: dismiss or correct the other row
 #   POSSIBLE_DUPLICATE_AWARD   the student already has an ACTIVE award for the event: a correction, not a bulk award
@@ -70,12 +77,14 @@ OVERRIDABLE_ISSUES = frozenset({
     "UNMATCHED_EVENT", "EVENT_MISMATCH", "CLUB_MISMATCH", "PARTIAL_EVENT_MATCH",
 })
 BLOCKING_ISSUES = frozenset({
-    "MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE", "MISSING_POINTS", "INVALID_POINTS",
+    "CONFLICTING_IDS", "MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE", "NOT_MATCHED_YET",
+    "MISSING_POINTS", "INVALID_POINTS",
     "DUPLICATE_ROW", "POSSIBLE_DUPLICATE_AWARD", "OTHER",
 })
 # The blocking issues split by what the Dean has to do: identify the student (Edit -> select the student, or dismiss)
 # or correct the record's data (points, duplicates, existing awards). Used to group records in the bulk preview.
-IDENTITY_ISSUES = frozenset({"MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE"})
+IDENTITY_ISSUES = frozenset({"CONFLICTING_IDS", "MISSING_USN", "INVALID_USN", "UNKNOWN_USN", "UNMATCHED_LOW_CONFIDENCE",
+                             "NOT_MATCHED_YET"})
 MIN_OVERRIDE_CHARS, MIN_OVERRIDE_WORDS = 10, 3
 
 
@@ -101,6 +110,7 @@ def override_reason_problem(reason: str | None) -> str | None:
 # codes not listed are OTHER. A record counts once per group however many of the group's codes it has.
 REASON_GROUPS = (
     ("NOT_REGISTERED", ("UNKNOWN_USN",)),
+    ("NOT_MATCHED_YET", ("NOT_MATCHED_YET",)),
     ("INVALID_USN", ("INVALID_USN",)),
     ("MISSING_USN", ("MISSING_USN",)),
     ("LOW_CONFIDENCE", ("LOW_CONFIDENCE", "UNMATCHED_LOW_CONFIDENCE")),
@@ -148,8 +158,7 @@ def issue_codes(message: str | None) -> list[str]:
 
 def normalize_usn(raw: str | None) -> str | None:
     """Trim and upper-case only. Characters OCR may have misread are left exactly as read."""
-    value = re.sub(r"\s+", "", raw or "").upper()
-    return value or None
+    return normalize_id(raw)
 
 
 def _words(text: str | None) -> list[str]:
@@ -183,13 +192,21 @@ def confident(confidence) -> bool:
     return confidence is not None and Decimal(str(confidence)) >= LOW_CONFIDENCE
 
 
-def auto_match(db: Session, raw_usn: str | None, confidence) -> str | None:
-    """The student a freshly extracted row belongs to, or None. Only an exact, well-formed, confidently read USN of a
-    registered student is matched; anything else is left for the Dean to select."""
-    usn = normalize_usn(raw_usn)
-    if not usn_format_ok(usn) or not confident(confidence):
+def auto_match(db: Session, raw_usn: str | None, confidence, alt_id: str | None = None) -> str | None:
+    """The student a freshly extracted row belongs to, or None. Only an exact, well-formed, confidently read ID of a
+    registered student is matched, by USN or admission number. With two IDs on the row, one registered ID is enough;
+    if they belong to two different students, nothing is matched and the Dean decides."""
+    if not confident(confidence):
         return None
-    return db.scalar(select(Student.usn).where(Student.usn == usn))
+    ids = [i for i in map(normalize_id, (raw_usn, alt_id)) if usn_format_ok(i)]
+    students = {s.usn for s in find_students(db, ids).values()}
+    return students.pop() if len(students) == 1 else None
+
+
+def row_ids(r: OcrRecord) -> list[str]:
+    """The IDs OCR read on the row, normalised: the USN column first, then a second ID if there was one."""
+    ids = map(normalize_id, (r.extracted_usn, (r.raw_extraction or {}).get("alt_id")))
+    return list(dict.fromkeys(i for i in ids if i))
 
 
 # --- event and club (batch level) -------------------------------------------------------------------------------
@@ -457,17 +474,23 @@ def validate_records(db: Session, records: list[OcrRecord], event: Event | None)
     own problems count: batch-level warnings (batch_warnings) never make a record an exception."""
     live = [r for r in records if r.validation_status != ValidationStatus.DISMISSED]
 
+    # Every ID of the batch -> its student, by USN or admission number.
+    students = find_students(db, [i for r in live for i in (r.matched_student_usn, *filter(usn_format_ok, row_ids(r)))])
+
     def key(r: OcrRecord) -> str | None:
-        return r.matched_student_usn or normalize_usn(r.extracted_usn)
+        """Who the row is about: the same person listed once by USN and once by admission number is one key."""
+        if r.matched_student_usn:
+            return r.matched_student_usn
+        ids = row_ids(r)
+        known = {students[i].usn for i in ids if i in students}
+        return known.pop() if len(known) == 1 else (ids[0] if ids and not known else None)
 
     groups = defaultdict(list)
     for r in live:
         if key(r):
             groups[key(r)].append(r)
 
-    lookup = {r.matched_student_usn for r in live if r.matched_student_usn}
-    lookup |= {u for r in live if usn_format_ok(u := normalize_usn(r.extracted_usn))}
-    students = {s.usn: s for s in db.scalars(select(Student).where(Student.usn.in_(lookup)))} if lookup else {}
+    lookup = {s.usn for s in students.values()}
     awarded = set()
     if event is not None and lookup:
         awarded = set(db.scalars(select(PointLedger.usn).where(PointLedger.event_id == event.event_id,
@@ -493,23 +516,42 @@ def record_problems(r: OcrRecord, students: dict, awarded: set, event: Event | N
     if raw.get("structure_issue"):
         problems.append(f"Unexpected row structure: {raw['structure_issue']}")
 
-    usn, matched = normalize_usn(r.extracted_usn), r.matched_student_usn
-    if matched is not None:
-        if usn != matched:              # the Dean picked someone other than what OCR read: keep that visible
+    ids, matched, added = row_ids(r), r.matched_student_usn, bool(raw.get("added_by"))
+    usn = ids[0] if ids else None
+    known = {i: students[i] for i in ids if usn_format_ok(i) and i in students}
+    if added:                       # the Dean typed this row in: there is no ID or name that OCR read
+        pass
+    elif matched is not None:
+        others = [i for i, s in known.items() if s.usn != matched]
+        if not any(s.usn == matched for s in known.values()):
+            # the Dean picked someone other than what OCR read: keep that visible
             problems.append(f"Selected student {matched} differs from the USN OCR read ('{r.extracted_usn or ''}')")
+        elif others:
+            problems.append(f"Selected student {matched} matches one ID on the row, but {others[0]} belongs to "
+                            f"another student")
+    elif len({s.usn for s in known.values()}) > 1:
+        problems.append(f"Conflicting IDs: {' and '.join(known)} belong to two different students; select the right one")
     elif usn is None:
         problems.append("Missing USN; select the student if you can identify them")
-    elif not usn_format_ok(usn):
+    elif known:
+        read = next(iter(known))
+        if confident(r.confidence_score):
+            problems.append(f"Not matched yet: {read} belongs to a registered student, but no student is selected; "
+                            f"re-check the list or select the student")
+        else:
+            problems.append(f"USN {read} belongs to a registered student but was not matched automatically because "
+                            f"the OCR confidence is low; select the student to confirm")
+    elif not any(map(usn_format_ok, ids)):
         problems.append(f"Invalid USN format: OCR read '{r.extracted_usn}' (expected a USN like {examples()}); "
                         f"select the student if you can identify them")
-    elif usn in students:
-        problems.append(f"USN {usn} belongs to a registered student but was not matched automatically because "
-                        f"the OCR confidence is low; select the student to confirm")
     else:
-        problems.append(f"Unknown USN: {usn} is not a registered student")
+        unknown = " and ".join(i for i in ids if usn_format_ok(i))
+        problems.append(f"Unknown USN: {unknown} is not a registered student")
 
     student = students.get(matched) if matched else None
-    if not (r.extracted_name or "").strip():
+    if added:
+        pass
+    elif not (r.extracted_name or "").strip():
         problems.append("Missing name")
     elif student is not None and not names_match(r.extracted_name, student.name):
         problems.append(f"Name mismatch: the list says '{r.extracted_name}', the student record says "
@@ -525,7 +567,9 @@ def record_problems(r: OcrRecord, students: dict, awarded: set, event: Event | N
         problems.append(parse_points(raw_points)[1] if raw_points else "Missing points")
 
     if r.confidence_score is not None and not confident(r.confidence_score):
-        problems.append(f"Low OCR confidence ({Decimal(str(r.confidence_score)):.2f}, below {LOW_CONFIDENCE:.2f})")
+        # rounded down: 0.8954 must not be shown as "0.90, below 0.90"
+        shown = Decimal(str(r.confidence_score)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        problems.append(f"Low OCR confidence ({shown:.2f}, below {LOW_CONFIDENCE:.2f})")
 
     if len(same_key) > 1:
         others = ", ".join(_label(o) for o in same_key if o is not r)

@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 from app.db import get_db, write_transaction
 from app.models import Event, PointLedger, Role, Student, UserAccount, student_point_summary as sps
 from app.permissions import not_found, require_roles, student_scope
-from app.schemas import LedgerRowOut, StudentDetailOut, StudentStatusIn, StudentSummaryOut
+from app.schemas import AssignUsnIn, LedgerRowOut, StudentDetailOut, StudentStatusIn, StudentSummaryOut
 from app.services import students as svc
+from app.student_ids import normalize_id
 
 router = APIRouter(prefix="/students", tags=["students"])
 readers = require_roles(Role.DEAN, Role.HOD, Role.STUDENT)
@@ -23,8 +24,9 @@ def summaries(user: UserAccount):
 
 def summary_out(row) -> StudentSummaryOut:
     s = row.Student
-    return StudentSummaryOut(usn=s.usn, name=s.name, department_code=s.department_code, entry_type=s.entry_type,
-                             student_status=s.student_status, current_semester=s.current_semester,
+    return StudentSummaryOut(usn=s.usn, admission_number=s.admission_number, name=s.name, department_code=s.department_code, entry_type=s.entry_type,
+                             student_status=s.student_status, admission_year=s.admission_year,
+                             current_semester=s.current_semester,
                              required_points=row.required_points,
                              earned_points=row.earned_points, remaining_points=row.remaining_points,
                              target_reached=row.target_reached)
@@ -36,6 +38,7 @@ def list_students(q: str = "",
                   semester_unknown: bool = Query(False, description="Only students whose semester is not recorded"),
                   department: str | None = Query(None, max_length=10,
                                                  description="Only this department (within the caller's scope)"),
+                  admission_year: int | None = Query(None, ge=1900, le=2100, description="Only this admission year"),
                   sort: Literal["usn", "semester"] = "usn", order: Literal["asc", "desc"] = "asc",
                   user: UserAccount = Depends(readers), db: Session = Depends(get_db)):
     """The caller's visible students (scope first: a HOD still sees only their own department), then the filters.
@@ -46,9 +49,12 @@ def list_students(q: str = "",
     stmt = summaries(user)
     if q.strip():
         like = f"%{q.strip().lower()}%"
-        stmt = stmt.where(or_(func.lower(Student.name).like(like), func.lower(Student.usn).like(like)))
+        stmt = stmt.where(or_(func.lower(Student.name).like(like), func.lower(Student.usn).like(like),
+                             func.lower(Student.admission_number).like(like)))
     if department and department.strip():
         stmt = stmt.where(Student.department_code == department.strip().upper())
+    if admission_year is not None:
+        stmt = stmt.where(Student.admission_year == admission_year)
     if semester is not None:
         stmt = stmt.where(Student.current_semester == semester)
     if semester_unknown:
@@ -63,7 +69,9 @@ def list_students(q: str = "",
 
 @router.get("/{usn}", response_model=StudentDetailOut)
 def student_detail(usn: str, user: UserAccount = Depends(readers), db: Session = Depends(get_db)):
-    row = db.execute(summaries(user).where(Student.usn == usn.strip().upper())).first()
+    wanted = normalize_id(usn)                           # a USN or an admission number
+    row = db.execute(summaries(user).where(or_(Student.usn == wanted, Student.admission_number == wanted))
+                     .order_by(Student.usn != wanted)).first()
     if row is None:             # out of scope and non-existent look the same on purpose
         raise not_found("Student")
     ledger = db.execute(select(PointLedger, Event.event_name).join(Event, Event.event_id == PointLedger.event_id)
@@ -82,4 +90,14 @@ def change_status(usn: str, body: StudentStatusIn, request: Request,
     status keeps login, read access, open requests and awards. Nothing is deleted."""
     with write_transaction(db):
         student = svc.change_status(db, user, usn, body.student_status, body.reason, request)
+    return summary_out(db.execute(summaries(user).where(Student.usn == student.usn)).one())
+
+
+@router.post("/{usn}/assign-usn", response_model=StudentSummaryOut)
+def assign_usn(usn: str, body: AssignUsnIn, request: Request,
+               user: UserAccount = Depends(require_roles(Role.DEAN)), db: Session = Depends(get_db)):
+    """Dean only: give a student who is registered under an admission number the official VTU USN. Their account,
+    requests, awards and OCR records follow, and the admission number keeps identifying them."""
+    with write_transaction(db):
+        student = svc.assign_usn(db, user, usn, body.new_usn, request)
     return summary_out(db.execute(summaries(user).where(Student.usn == student.usn)).one())

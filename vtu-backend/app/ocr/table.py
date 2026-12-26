@@ -25,6 +25,11 @@ value together with a name or points, or a serial number together with a name an
 (dates, signature numbers, letterhead, address lines, page numbers, fragments) is kept in `unparsed_lines` with the
 reason, never turned into a record and never silently dropped.
 
+Two student IDs. A list may identify students by VTU USN, by college admission number (a "SIN" or "Admission No"
+column), or by both. With one ID column, whatever it is called, that column is the USN column. With two, or with two
+IDs in one cell, the first is the row's `usn` and the other its `alt_id`; an empty or unusable USN cell leaves the
+admission number as the row's `usn`. Which student they mean is decided by validation, never here.
+
 Nothing here corrects anything the engine read. A USN is passed on exactly as read, so a misread USN is caught by
 validation (app/ocr/validation.py) and settled by the Dean.
 """
@@ -34,8 +39,10 @@ from dataclasses import dataclass
 from statistics import median
 
 from app.ocr.base import ExtractedRow, Extraction, ExtractionError
+from app.ocr.usn_policy import usn_format_ok
 
 ROLE_SERIAL, ROLE_NAME, ROLE_USN, ROLE_POINTS = "serial", "name", "usn", "points"
+ROLE_ADMISSION = "admission"                                 # a second ID column; see "Two student IDs" above
 DEFAULT_ORDER = (ROLE_USN, ROLE_NAME, ROLE_POINTS)          # used when the order is unknown
 
 _SERIAL = re.compile(r"\d{1,4}\.?")
@@ -49,6 +56,7 @@ _HEADER_ROLES = (
     (ROLE_SERIAL, re.compile(r"\bSL\b|\bS\.?\s?NO\b|\bSR\b|\bSERIAL\b")),
     (ROLE_NAME, re.compile(r"NAME")),
     (ROLE_USN, re.compile(r"USN")),
+    (ROLE_ADMISSION, re.compile(r"\bSIN\b|\bADMISSION\b|\bADMN?\b")),
     (ROLE_POINTS, re.compile(r"POINT")),
 )
 
@@ -59,6 +67,7 @@ class TextLine:
     text: str
     confidence: float
     box: tuple[float, float, float, float]          # x0, y0, x1, y1 in page pixels
+    reads: list | None = None                       # both readings when the text was read twice (app/ocr/paddle.py)
 
     @property
     def y_center(self) -> float:
@@ -78,6 +87,7 @@ class ParsedRow:
     issue: str | None
     method: str                                     # "geometry" | "tokens"
     columns: dict                                   # role -> text, as assigned (kept in raw_extraction)
+    alt_id: str | None = None                       # a second student ID on the row
     cell_roles: list | None = None                  # per cell, the column it was given to ("stray" if unused)
 
 
@@ -224,7 +234,12 @@ def _visual_rows(lines: list[TextLine], info: dict | None = None) -> list[list[T
 
 def _is_header(text: str) -> bool:
     words = text.upper()
-    return "USN" in words and "NAME" in words and "POINT" in words
+    has_id = "USN" in words or bool(dict(_HEADER_ROLES)[ROLE_ADMISSION].search(words))
+    return has_id and "NAME" in words and "POINT" in words
+
+
+_ONE_ID_COLUMN = re.compile(r"(?:USN|SIN|ADMISSION(?:\s*(?:NO|NUMBER))?\.?)\s*(?:/|\bOR\b)\s*"
+                            r"(?:USN|SIN|ADMISSION(?:\s*(?:NO|NUMBER))?\.?)")
 
 
 def header_order(visual: list[TextLine]) -> tuple[str, ...]:
@@ -232,7 +247,7 @@ def header_order(visual: list[TextLine]) -> tuple[str, ...]:
     they are written; a role named twice counts once."""
     found = []
     for line in visual:
-        text = line.text.upper()
+        text = _ONE_ID_COLUMN.sub("USN", line.text.upper())         # "USN / Admission No" heads one column, not two
         for role, pattern in _HEADER_ROLES:
             match = pattern.search(text)
             if match:
@@ -241,6 +256,8 @@ def header_order(visual: list[TextLine]) -> tuple[str, ...]:
     for _, _, role in sorted(found):
         if role not in order:
             order.append(role)
+    if ROLE_USN not in order:                                       # only an admission-number column: it is the ID column
+        order = [ROLE_USN if role == ROLE_ADMISSION else role for role in order]
     return tuple(order)
 
 
@@ -252,7 +269,7 @@ def _core(text: str) -> str:
 
 def _usn_shaped(text: str | None) -> bool:
     """A token that looks like a USN: 6-16 letters/digits with at least one letter and three digits (for example
-    1RV23EC081, RVCE25BBT401). Deliberately wider than the official pattern, which validation applies later; this
+    1RV23EC981, RVCE25BBT401). Deliberately wider than the official pattern, which validation applies later; this
     only decides what is a candidate, never what is accepted as a student."""
     core = _core(text or "")
     return (6 <= len(core) <= 16 and core.isalnum() and core.isascii() and any(c.isalpha() for c in core)
@@ -278,6 +295,22 @@ def _is_serial(text: str | None) -> bool:
     return bool(text) and bool(_SERIAL.fullmatch(text.strip()))
 
 
+def _two_ids(token: str) -> list[str] | None:
+    parts = token.split("/")
+    return parts if len(parts) == 2 and all(map(_usn_shaped, parts)) else None
+
+
+def _split_ids(usn: str | None, other: str | None = None) -> tuple[str | None, str | None]:
+    """(usn, alt_id) from the text of the ID column(s). One ID stays exactly as read. Two IDs in one cell
+    ("1RV24CS001 / RVCE24BCS001") are separated. Unusable text ("-", "NA") gives way to a usable ID."""
+    ids = [t for t in re.split(r"[\s/,;()|]+", usn or "") if _usn_shaped(t)]
+    if len(ids) >= 2:
+        return ids[0], ids[1]
+    if other and _usn_plausible(other):
+        return (usn, other) if usn and _usn_plausible(usn) else (other, None)
+    return usn, None
+
+
 # --- reading one row --------------------------------------------------------------------------------------------
 
 def _issue(usn, name, points) -> str | None:
@@ -288,7 +321,8 @@ def _issue(usn, name, points) -> str | None:
 
 
 def _parse_tokens(tokens: list[str], order: tuple[str, ...]) -> ParsedRow:
-    tokens = list(tokens)
+    # "RVCE24BCS101/1RV24CS001" is two IDs, not one malformed token.
+    tokens = [part for t in tokens for part in (_two_ids(t) or [t])]
     serial = None
     if tokens and _is_serial(tokens[0]) and ((ROLE_SERIAL in order and len(tokens) >= 2) or len(tokens) > 3):
         serial, tokens = tokens[0], tokens[1:]                  # leading serial-number column
@@ -298,20 +332,26 @@ def _parse_tokens(tokens: list[str], order: tuple[str, ...]) -> ParsedRow:
         usn_index = 0                                           # USN-first lists: the first token is the USN
     usn = tokens[usn_index] if usn_index is not None else None
 
-    candidates = [i for i, t in enumerate(tokens) if i != usn_index and _points_text(t)]
+    # A second token in a real ID format is the row's other ID. Only the strict formats count here: a loosely
+    # USN-shaped token may be part of a name or a stamp.
+    alt_index = next((i for i, t in enumerate(tokens) if i != usn_index and usn_format_ok(_core(t).upper())), None)
+    ids = (usn_index, alt_index)
+
+    candidates = [i for i, t in enumerate(tokens) if i not in ids and _points_text(t)]
     points_first = ROLE_POINTS in order and ROLE_NAME in order and order.index(ROLE_POINTS) < order.index(ROLE_NAME)
     points_index = (candidates[0] if points_first else candidates[-1]) if candidates else None
     # Points sit at an end of the row (or next to the USN); a digit-bearing token inside the name is not points.
     if points_index is not None and 0 < points_index < len(tokens) - 1 and not (
-            usn_index is not None and abs(points_index - usn_index) == 1):
+            any(i is not None and abs(points_index - i) == 1 for i in ids)):
         points_index = None
     points = tokens[points_index] if points_index is not None else None
 
-    name = " ".join(t for i, t in enumerate(tokens) if i not in (usn_index, points_index)) or None
+    name = " ".join(t for i, t in enumerate(tokens) if i not in (*ids, points_index)) or None
     issue = None
-    if len(tokens) < 3:                 # as before: judged by how many values the row has, not by which are found
+    if len(tokens) - (alt_index is not None) < 3:   # as before: judged by how many values the row has, not by which are found
         issue = f"Row has {len(tokens)} value(s); expected USN, NAME and POINTS"
-    return ParsedRow(usn=usn, name=name, points=points, serial=serial, issue=issue, method="tokens", columns={})
+    return ParsedRow(usn=usn, name=name, points=points, serial=serial, issue=issue, method="tokens", columns={},
+                     alt_id=tokens[alt_index] if alt_index is not None else None)
 
 
 def parse_row(tokens: list[str], order: tuple[str, ...] = DEFAULT_ORDER) -> tuple[str | None, str | None,
@@ -343,10 +383,11 @@ def _parse_by_geometry(cells: list[TextLine], anchors: dict[str, float]) -> Pars
         columns[role] = " ".join(c.text.strip() for c in keep) or None
     if stray:
         columns["stray"] = stray            # handwriting, stamps and marks the engine read between columns
-    usn, name, points = columns.get(ROLE_USN), columns.get(ROLE_NAME), _points_text(columns.get(ROLE_POINTS))
+    usn, alt_id = _split_ids(columns.get(ROLE_USN), columns.get(ROLE_ADMISSION))
+    name, points = columns.get(ROLE_NAME), _points_text(columns.get(ROLE_POINTS))
     return ParsedRow(usn=usn, name=name, points=points, serial=columns.get(ROLE_SERIAL),
                      issue=_issue(usn, name, points), method="geometry", columns=columns,
-                     cell_roles=[role_of[id(c)] for c in cells])
+                     alt_id=alt_id, cell_roles=[role_of[id(c)] for c in cells])
 
 
 def _fitting_cells(role: str, group: list[TextLine]) -> list[TextLine]:
@@ -355,7 +396,7 @@ def _fitting_cells(role: str, group: list[TextLine]) -> list[TextLine]:
     if len(group) < 2:
         return group
     texts = [c.text.strip() for c in group]
-    if role == ROLE_USN:
+    if role in (ROLE_USN, ROLE_ADMISSION):
         fit = [c for c, t in zip(group, texts) if _usn_shaped(t)]
         if len(fit) == 1:
             return fit
@@ -457,19 +498,21 @@ def rows_from_lines(lines: list[TextLine], pages: int) -> Extraction:
             # stray mark (a tick, show-through from the back of the sheet) contributes no value, so its confidence
             # must not block matching of a cleanly read USN; every cell keeps its own confidence in raw["cells"].
             value_cells = [l for i, l in enumerate(cells)
-                           if parsed.cell_roles and parsed.cell_roles[i] in (ROLE_USN, ROLE_NAME, ROLE_POINTS)]
+                           if parsed.cell_roles and parsed.cell_roles[i] in (ROLE_USN, ROLE_ADMISSION, ROLE_NAME, ROLE_POINTS)]
             rows.append(ExtractedRow(
                 page_number=page, row_number=row_number, usn=parsed.usn, name=parsed.name, points=parsed.points,
                 confidence=round(min(l.confidence for l in value_cells or cells), 4), structure_issue=parsed.issue,
+                alt_id=parsed.alt_id,
                 raw={"text": text, "method": parsed.method, "serial": parsed.serial,
                      "columns": parsed.columns or None,
                      "cells": [{"text": l.text, "confidence": round(l.confidence, 4),
                                 "box": [round(v, 1) for v in l.box],
-                                **({"role": parsed.cell_roles[i]} if parsed.cell_roles else {})}
+                                **({"role": parsed.cell_roles[i]} if parsed.cell_roles else {}),
+                                **({"reads": l.reads} if l.reads else {})}
                                for i, l in enumerate(cells)]}))
     if not header_seen:
-        raise ExtractionError("No participant table was found: expected a header row naming the USN, NAME and "
-                              "POINTS columns. Check that this is a signed point list.")
+        raise ExtractionError("No participant table was found: expected a header row naming the USN (or admission number), "
+                              "NAME and POINTS columns. Check that this is a signed point list.")
     if not rows:
         raise ExtractionError("The participant table has a header row but no participant rows could be read.")
     return Extraction(pages_processed=pages, rows=rows, title_text=" ".join(title),

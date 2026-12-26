@@ -32,6 +32,20 @@
      "note": "New department approved by the owner 2026-11-29. Not the existing EI (Electronics and Instrumentation Engineering)."},
     {"program_id": "B.E IN INDUSTRIAL ENGINEERING AND MANAGEMENT", "department_code": "IM", "department_name": "Industrial Engineering and Management", "new_department": true, "note": "New department approved by the owner 2026-11-29."},
     {"program_id": "ME- Mechanical Engineering", "department_code": "ME", "new_department": false,
-     "note": "Owner confirmed 2026-11-29: Mechanical Engineering (ME). A separate PROGRAM ID from B.E IN MECHANICAL ENGINEERING with its own approval; the two are not merged."}
+     "note": "Owner confirmed 2026-11-29: Mechanical Engineering (ME). A separate PROGRAM ID from B.E IN MECHANICAL ENGINEERING with its own approval; the two are not merged."},
+    {"program_id": "CS - Computer Science & Engineering", "department_code": "CS", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "EC - Electronics & Communication Engineering", "department_code": "EC", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "IS - Information Science & Engineering", "department_code": "IS", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "ME - Mechanical Engineering", "department_code": "ME", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "AIML (CI)- Computer science (Artificial Intelligence)", "department_code": "AI", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "CY - Computer Science & Engineering (Cyber security)", "department_code": "CY", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "CV - Civil Engineering", "department_code": "CV", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "AS- Aerospace Engineering", "department_code": "AS", "department_name": "Aerospace Engineering", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "ET - Electronics and Telecommunication Engineering", "department_code": "ET", "department_name": "Electronics and Telecommunication Engineering", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "EE - Electrical & Electronics Engineering", "department_code": "EE", "department_name": "Electrical and Electronics Engineering", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "CD - Computer Science & Engineering( Data science)", "department_code": "CD", "new_department": false, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "IM - Industrial Engineering & Management", "department_code": "IM", "department_name": "Industrial Engineering and Management", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "CH - Chemical Engineering", "department_code": "CH", "department_name": "Chemical Engineering", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."},
+    {"program_id": "BT - Biotechnology", "department_code": "BT", "department_name": "Biotechnology", "new_department": true, "note": "2025 course workbook spelling (added 2026-12-26)."}
   ]
 }

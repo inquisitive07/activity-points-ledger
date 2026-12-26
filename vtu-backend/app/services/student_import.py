@@ -3,6 +3,8 @@
 Nothing is invented. Every value of a `student` row comes from the file or from a Dean-approved mapping:
   CSV columns   usn, name, program_id, admission_year, email, entry_type, student_status   (required)
                 current_semester                                                            (optional, 1-8)
+                admission_number    the college admission number (optional). `usn` may be empty when this is given:
+                                    the student is then registered under it until VTU issues the USN
   department    PROGRAM ID -> department through app/services/program_mapping.py: only proposals the Dean approved.
                 An approved proposal may name a new department, which the import creates in the same transaction.
 
@@ -43,12 +45,13 @@ from sqlalchemy.orm import Session
 
 from app.audit import audit
 from app.models import Department, EntryType, Student, StudentStatus, UserAccount
-from app.ocr.usn_policy import examples, usn_format_ok
+from app.ocr.usn_policy import RVCE_ID, approved_format, examples, usn_format_ok
 from app.services import program_mapping as mapping
 from app.services.program_mapping import MappingView, clean, program_key
+from app.student_ids import find_students
 
 REQUIRED = ("usn", "name", "program_id", "admission_year", "email", "entry_type", "student_status")
-OPTIONAL = ("current_semester",)
+OPTIONAL = ("current_semester", "admission_number")
 _EMAIL = re.compile(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+")
 
 NEW, EXISTING_SAME, EXISTING_DIFFERENT, DUPLICATE = "NEW", "EXISTING_SAME", "EXISTING_DIFFERENT", "DUPLICATE"
@@ -84,6 +87,7 @@ class Row:
     entry_type: str = ""
     student_status: str = ""
     current_semester: int | None = None
+    admission_number: str | None = None
     department_code: str | None = None
     department_name: str | None = None
     action: str = NEW
@@ -96,7 +100,7 @@ class Row:
 
     def identity(self) -> tuple:
         return (self.name.casefold(), self.email, program_key(self.program_id), self.admission_year, self.entry_type,
-                self.student_status, self.current_semester)
+                self.student_status, self.current_semester, self.admission_number)
 
 
 def read_rows(data: bytes) -> list[Row]:
@@ -136,8 +140,15 @@ def _check(r: Row) -> Row:
     r.name, r.program_id = clean(o["name"]), clean(o["program_id"])
     r.email = clean(o["email"]).lower()
     r.entry_type, r.student_status = clean(o["entry_type"]).upper(), clean(o["student_status"]).upper()
+    number = clean(o.get("admission_number")).replace(" ", "").upper() or None
+    if number and not RVCE_ID.pattern.fullmatch(number):
+        r.problem("INVALID_ADMISSION_NUMBER", f"Admission number is not in the approved format (like {RVCE_ID.example})")
+    r.usn = r.usn or number or ""                                  # no USN yet: registered under the admission number
+    r.admission_number = number or (r.usn if RVCE_ID.pattern.fullmatch(r.usn) else None)
+    if RVCE_ID.pattern.fullmatch(r.usn) and r.admission_number != r.usn:
+        r.problem("ADMISSION_NUMBERS_DIFFER", "The USN column holds an admission number other than admission_number")
     if not r.usn:
-        r.problem("MISSING_USN", "USN is empty")
+        r.problem("MISSING_USN", "USN and admission number are both empty; one of them is required")
     elif len(r.usn) > 20 or not usn_format_ok(r.usn):
         r.problem("INVALID_USN", f"USN is not in an approved format (like {examples()})")
     if not r.name:
@@ -158,9 +169,10 @@ def _check(r: Row) -> Row:
         r.problem("INVALID_ADMISSION_YEAR", f"Admission year must be a four-digit year, not later than {this_year}")
     else:
         r.admission_year = int(year)
-        if usn_format_ok(r.usn) and r.usn[3:5] != year[2:]:
+        fmt = approved_format(r.usn)
+        if fmt and (usn_year := fmt.admission_year(r.usn)) != int(year):
             r.warnings.append({"code": "USN_YEAR_DIFFERS",
-                               "message": f"The USN's year ({r.usn[3:5]}) differs from the admission year ({year})"})
+                               "message": f"The USN's year ({usn_year % 100:02d}) differs from the admission year ({year})"})
     if not r.entry_type:
         r.problem("MISSING_ENTRY_TYPE", "Entry type is empty")
     elif r.entry_type not in {e.value for e in EntryType}:
@@ -242,15 +254,27 @@ def preview(db: Session, data: bytes, views: dict[str, MappingView] | None = Non
                 r.action = DUPLICATE
                 r.warnings.append({"code": "DUPLICATE_ROW", "message": f"Repeats line {same[0].line}; skipped"})
 
+    by_number: dict[str, list[Row]] = {}
+    for r in rows:
+        if r.admission_number and r.action not in (INVALID, DUPLICATE, CONFLICT):
+            by_number.setdefault(r.admission_number, []).append(r)
+    for same in by_number.values():
+        if len({r.usn for r in same}) > 1:
+            for r in same:
+                r.action = CONFLICT
+                r.problem("CONFLICTING_ROWS", "Other rows of the file give this admission number to another USN (line "
+                          + ", ".join(str(o.line) for o in same if o is not r) + ")")
+
     # 3. existing students: compared, never overwritten
     candidates = [r for r in rows if r.action in (NEW, UNVERIFIED, UNMAPPED)]
-    existing = {s.usn: s for s in db.scalars(select(Student).where(Student.usn.in_([r.usn for r in candidates])))} \
-        if candidates else {}
+    existing = find_students(db, [i for r in candidates for i in (r.usn, r.admission_number)])
     for r in candidates:
-        s = existing.get(r.usn)
+        s = existing.get(r.usn) or existing.get(r.admission_number)
         if s is None:
             continue
         r.differences = [f for f, same in (
+            ("USN", r.usn in (s.usn, s.admission_number)),
+            ("admission number", r.admission_number is None or s.admission_number == r.admission_number),
             ("name", s.name.casefold() == r.name.casefold()), ("email", s.email.lower() == r.email),
             ("department", r.department_code is None or s.department_code == r.department_code),
             ("admission_year", s.admission_year == r.admission_year), ("entry_type", s.entry_type == r.entry_type),
@@ -312,7 +336,7 @@ def commit(db: Session, user: UserAccount, data: bytes, file_sha256: str, previe
     for r in new:
         db.add(Student(usn=r.usn, name=r.name, email=r.email, department_code=r.department_code,
                        entry_type=r.entry_type, admission_year=r.admission_year, current_semester=r.current_semester,
-                       student_status=r.student_status))
+                       student_status=r.student_status, admission_number=r.admission_number))
     db.flush()
     by_department = dict(sorted(Counter(r.department_code for r in new).items()))
     entry = audit(db, user.email, "STUDENTS_IMPORTED", "student", None, new_values={
