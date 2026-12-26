@@ -71,4 +71,4 @@ def health(db: Session = Depends(get_db)):
     if not state["up_to_date"]:
         return JSONResponse({"status": "schema_out_of_date", **state, "detail": schema_status.drift_message(state)},
                             status_code=503)
-    return {"status": "ok", **state}
+    return {"status": "ok", "environment": settings.app_environment, **state}

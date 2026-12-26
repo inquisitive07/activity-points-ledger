@@ -6,30 +6,52 @@ Uploaded files use private local storage (a Docker volume); S3-compatible object
 ## Services
 | Service | Runs in | Reach it from the Mac | Reach it from other containers |
 |---|---|---|---|
-| `api-frontend` (the API the website uses, own database) | Docker | `http://localhost:8002` | – |
+| `api-frontend` (the API) | Docker, native on Intel and Apple Silicon | `http://localhost:8002` (docs: `/docs`) | – |
 | `db` (PostgreSQL 16) | Docker | `localhost:5433` (pgAdmin, psql) | `db:5432` |
-| `api` (FastAPI) | Docker, native on Intel and Apple Silicon | `http://localhost:8001` (docs: `/docs`) | `api:8000` |
 
 Port 5432 on the Mac is a separate Homebrew PostgreSQL server; it is not this project's database.
 
-Volumes: `pgdata` (database files), `storage` (uploaded files), `paddle_models` (OCR model cache).
+Volumes: `pgdata` (database files), `storage_real` and `storage_frontend` (uploaded files), `paddle_models` (OCR model cache).
 `docker compose stop` / `down` keep volumes; only `docker compose down -v` deletes them.
 
 ## Run
-Normally: `./start.sh` in the repository root (and `./stop.sh`). It starts everything the website needs and is safe to
-repeat. `./start.sh --build` also rebuilds the image, needed after changing `requirements*.txt` or the `Dockerfile`.
+From the repository root:
 
-The separate main API on port 8001 (database `vtu_ledger`), by hand:
+    ./start.sh            the REAL data (vtu_ledger_real); the first time it asks for the Dean's email and password
+    ./start.sh --demo     the demo data (vtu_ledger_frontend), marked by a banner on every page
+    ./start.sh --build    also rebuild the image, after changing requirements*.txt or the Dockerfile
+    ./stop.sh             stop everything; data is kept
 
-    cp .env.example .env
-    docker compose build api                              # first build is slow (OCR libraries)
-    docker compose run --rm --no-deps api python scripts/ocr_smoke.py   # optional OCR health check
-    docker compose up -d                                  # db + api; migrations run on api start
-    docker compose exec api python scripts/seed.py
-    curl http://localhost:8001/health                     # {"status":"ok"}
+It is safe to repeat. One environment runs at a time; to switch, run `start.sh` again and sign in again.
 
-### Demo accounts — LOCAL DEVELOPMENT / DEMO ONLY
-Created by `scripts/seed.py` for the local Docker database. Every account uses the password **`vtu@123`** (stored
+| | Real | Demo |
+|---|---|---|
+| Database | `vtu_ledger_real` | `vtu_ledger_frontend` |
+| Uploaded files (volume) | `storage_real` | `storage_frontend` |
+| Settings, created by `start.sh`, git-ignored | `.env.real` | `.env.frontend` |
+| API's database account | `ledger_app` | `ledger_demo` |
+
+`scripts/new_real_database.py` fills the real database once: departments, point targets, clubs and the real students
+from the demo database. It copies no event, award, OCR list, document or login.
+
+**Database accounts.** Migrations use the owner `vtu`. The API uses a limited account (`scripts/db_roles.py`, applied at
+every start) that cannot delete rows, change the schema, change `audit_log` or open another database. Passwords are random
+and only in the `.env` files. Ports 5433 and 8002 answer on this Mac only. The API refuses to start with a weak `JWT_SECRET`.
+
+**Logins.** The Dean creates HOD, Club Lead and student logins on the Accounts page. First passwords are random, shown
+once, and must be changed at the first sign-in. To choose a new password for the Dean:
+
+    docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend python scripts/create_dean.py
+
+## Backups
+    ./backup.sh                                  every database with its uploaded files, into ../activity-points-ledger-backups/
+    ./restore.sh <backup folder> real            into a NEW database and volume beside the current ones, to look at
+    ./restore.sh <backup folder> real --replace  use the backup; asks you to type the database name, keeps the old database
+
+Copy backups to another disk too: a folder on the same Mac does not survive losing the Mac. They contain student data.
+
+### Demo accounts — DEMO DATABASE ONLY
+Created by `scripts/seed.py`. They do not exist in the real database. Every account uses the password **`vtu@123`** (stored
 only as a bcrypt hash, with a separate salt per account). Never seed these accounts into a shared or production
 database. The `@vtu.edu.in` login emails (and the students' contact emails) are fictional development/demo
 values; they are kept unchanged because the append-only audit history references the login emails.
@@ -45,9 +67,9 @@ e.g. `1RV24IS063`.
 | `student4@vtu.edu.in` | STUDENT | 1RV22CD033 Neha Patil (CD) |
 | `student5@vtu.edu.in` | STUDENT | 1RV23EI419 Karthik Bhat (EI, lateral) |
 | `student6@vtu.edu.in` | STUDENT | 1RV23CY402 Rohan Gowda (CY, lateral) — **DISABLED**, login must be refused |
-| `club@vtu.edu.in` | CLUB_LEAD | Robotics Club |
-| `cultural.lead@vtu.edu.in` | CLUB_LEAD | Cultural Club |
-| `nss.lead@vtu.edu.in` | CLUB_LEAD | NSS Unit |
+| `club@vtu.edu.in` | CLUB_LEAD | Astra Robotics (seeded as Robotics Club) |
+| `cultural.lead@vtu.edu.in` | CLUB_LEAD | Cultural Activity Team (CAT) (seeded as Cultural Club) |
+| `nss.lead@vtu.edu.in` | CLUB_LEAD | NSS (seeded as NSS Unit) |
 | `coding.lead@vtu.edu.in` | CLUB_LEAD | Coding Club |
 | `dean@vtu.edu.in` | DEAN | — |
 | `hod@vtu.edu.in` | HOD | CS |
@@ -61,13 +83,14 @@ An existing database seeded before the RVCE change is converted once with `scrip
 default; see its docstring for the transaction and file-handling sequence).
 
 ## Migrations
-    docker compose exec api alembic upgrade head
-    docker compose exec api alembic current
-    docker compose exec api alembic revision -m "describe change"
+Applied by `./start.sh`. Take a backup first. To look or to add one:
+
+    docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend alembic current
+    docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend alembic revision -m "describe change"
 
 ## Schema
 The 14 tables, one view and the constraints are in `CLAUDE.md` section 5 and 18.5 and in `alembic/versions_v2/`
-(`v2_0001` baseline, `v2_0002` `point_request.claimed_event_name`, `v2_0003` `student.admission_number`).
+(`v2_0001` baseline, `v2_0002` `point_request.claimed_event_name`, `v2_0003` `student.admission_number`, `v2_0004` the `DISCARDED` batch status).
 `alembic/versions/` is the earlier UUID schema, kept for history and never run.
 
 ## OCR speed
@@ -188,28 +211,14 @@ Full frontend-facing reference: **`API_INTEGRATION.md`** (auth flow, errors, end
 - Stalled OCR: a batch whose background run was lost can be marked FAILED (no records exist for it) and retried; a
   run that finishes late is discarded, so recovery cannot duplicate records or awards.
 
-## Frontend integration environment (port 8002)
-An isolated API for manual testing of the React app. It shares the `db` server but uses its **own database
-`vtu_ledger_frontend`**, its own storage volume (`storage_frontend`) and its own `.env.frontend` (separate JWT secret,
-so tokens from port 8001 are rejected). It never reads `.env` and never touches `vtu_ledger`.
+## Checks
+    ./scripts/check_demo_env.sh vtu_ledger_real       read-only: API, schema, CORS (start.sh runs it)
+    python3 scripts/check_private_data.py             no student data in Git; run before every commit
+    python -m pytest -q -m "not ocr_engine"           server tests (requirements.txt + requirements-test.txt), own database
+    cd ../vtu-ledger && npm run lint && npm run test:e2e      website, on a throw-away database
 
-    cp .env.frontend.example .env.frontend      # then set a long random JWT_SECRET
-    docker compose exec db psql -U vtu -d postgres -c "CREATE DATABASE vtu_ledger_frontend"     # once
-    docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d --no-deps api-frontend
-    docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend python scripts/seed_frontend.py
-    curl http://localhost:8002/health
+GitHub runs these on every push (`.github/workflows/checks.yml`). The real-OCR tests (`-m ocr_engine`) run only locally.
 
-`scripts/seed_frontend.py` refuses to run unless both `DATABASE_URL` and `SELECT current_database()` name
-`vtu_ledger_frontend`. Use `--no-deps` so the running `db`/`api` containers are not recreated. Plain
-`docker compose ...` commands without `-f docker-compose.frontend.yml` report `api-frontend` as an orphan; that is
-harmless (do not pass `--remove-orphans` unless you mean to remove it). Never use `down -v`.
-
-**Before a demo:** `./scripts/check_demo_env.sh` (read-only) checks that the React `.env` points at 8002, that
-`api-frontend` uses `vtu_ledger_frontend`, that `/health` is 200, and that CORS allows `http://localhost:5173`.
-
-**After pulling a new migration:** the container runs `alembic upgrade head` only when it starts, but `--reload`
-loads new code at once, so new code can meet an old schema. `/health` then answers **503 `schema_out_of_date`**
-(and the startup log says so) instead of `ok`, and affected endpoints return a readable 500 naming both revisions.
-Apply it with `docker compose -f docker-compose.yml -f docker-compose.frontend.yml exec api-frontend alembic upgrade head`.
+**After pulling a new migration:** run `./start.sh` again. Until then `/health` answers **503 `schema_out_of_date`**.
 Unhandled server errors are returned as JSON 500s inside CORS (`app/errors.py`), so the browser shows the real error
-instead of "Cannot reach the server".
+instead of "Cannot reach the server". Never use `docker compose down -v`: it deletes every database and file.

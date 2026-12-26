@@ -80,7 +80,7 @@ Constraints that go beyond plain column checks:
 | `current_semester` | `student` | `BETWEEN 1 AND 8` (owner-approved) |
 | FK `student.entry_type → point_requirement.entry_type` | `student` | Required points are looked up, never copied |
 
-Later migrations: `v2_0002` lets a new-activity claim name an unregistered event; `v2_0003` adds `student.admission_number` (unique, nullable) and makes the four foreign keys to `student.usn` `ON UPDATE CASCADE`.
+Later migrations: `v2_0002` lets a new-activity claim name an unregistered event (`point_request.claimed_event_name`, with `event_id` empty until the Dean links one); `v2_0004` adds the `DISCARDED` batch status; `v2_0003` adds `student.admission_number` (unique, nullable) and makes the four foreign keys to `student.usn` `ON UPDATE CASCADE`.
 
 **Two IDs.** A student may have a VTU USN, a college admission number, or both. `app/student_ids.py` is the single lookup (USN or admission number, exact match) used by login, OCR matching, the Dean's selection, search and import. Until the USN is issued `student.usn` holds the admission number; `services/students.assign_usn` (Dean, audited) replaces it and the cascade carries the account, requests, awards and OCR records along.
 
@@ -97,10 +97,10 @@ A plpgsql function `audit_log_immutable()` and a `BEFORE UPDATE OR DELETE` trigg
 `docker-compose.yml` runs:
 
 - `db` — `postgres:16-alpine`, host port **5433** (5432 on the Mac is a separate Homebrew server).
-- `api` — built from the `Dockerfile` for the machine's own architecture (PaddlePaddle 3.2.2 has a Linux ARM wheel, so it runs natively on Apple Silicon), host port **8001**. The start command runs `alembic upgrade head` then `uvicorn --reload`.
+- `api` — built from the `Dockerfile` for the machine's own architecture (PaddlePaddle 3.2.2 has a Linux ARM wheel, so it runs natively on Apple Silicon), used to build the image. Its own port 8001 and database are no longer used.
 - Volumes: `pgdata`, `storage` (uploads), `paddle_models` (OCR model cache).
 
-`docker-compose.frontend.yml` adds an isolated `api-frontend` on port **8002** with its **own database** (`vtu_ledger_frontend`), storage volume and `.env.frontend` (separate JWT secret), for the React app. This is what `./start.sh` in the repository root starts, together with the website. `scripts/seed_frontend.py` refuses to run unless the connected database is that one, and leaves a database that already has students alone.
+`docker-compose.frontend.yml` adds `api-frontend` on port **8002**, the API the website uses. `./start.sh` starts it on the **real** data (`vtu_ledger_real`, volume `storage_real`, `.env.real`) and `./start.sh --demo` on the **demo** data (`vtu_ledger_frontend`, `storage_frontend`, `.env.frontend`). Each has its own JWT secret and its own limited database account. `scripts/new_real_database.py` fills the real database once; `scripts/seed_frontend.py` seeds only an empty demo database. `backup.sh` and `restore.sh` cover databases and files.
 
 ### 3.5 Seed data
 
@@ -115,7 +115,7 @@ A plpgsql function `audit_log_immutable()` and a `BEFORE UPDATE OR DELETE` trigg
 - Email is lower-cased; a rate-limit key `email|ip` allows 5 failures per 5 minutes (`ratelimit.py`, in-memory, per process).
 - `verify_password` runs bcrypt even when the account does not exist (against a precomputed dummy hash), so response time does not reveal which emails exist.
 - Outcomes are audited: `LOGIN`, `LOGIN_FAILED` (the typed email is recorded only if it names a real account, so a password typed into the email box never reaches the log), `LOGIN_REJECTED` (disabled account → 403).
-- The JWT is HS256 with claims `sub` (email), `role` (informational), `iat`, `exp`, `jti`. Lifetime defaults to 480 minutes. `main.py` logs a warning if `JWT_SECRET` is the default or under 32 chars.
+- The JWT is HS256 with claims `sub` (email), `role` (informational), `iat`, `exp`, `jti`. Lifetime defaults to 480 minutes. A `pwd` claim (a fingerprint of the password hash) ends older sessions when the password changes. `main.py` refuses to start if `JWT_SECRET` is the default or too short.
 
 ### 4.2 Per-request identity (`deps.py`)
 
@@ -325,12 +325,12 @@ CORS allows only the configured exact origins (a wildcard is refused at startup)
 |---|---|
 | Student (`Student.jsx`) | Dashboard (required/earned/remaining, ledger history), Events (published, claim entry), Claims & Evidence (submit/withdraw requests, attach files), Vault (filtered documents with preview/download) |
 | Club lead (`Club.jsx`, `Events.jsx`) | Dashboard, event create/edit/publish/complete/close, verification queue for `MISSING_FROM_LIST`/`CORRECTION` requests (verify/reject with comment via `Review.jsx`) |
-| Dean | `DeanOcr.jsx` (upload signed list → polled batch → record review/correct/confirm/dismiss → commit), `DeanClaims.jsx` (approve/reject), `DeanStudents.jsx` (directory, status changes), `DeanEvents.jsx`, `DeanClubs.jsx` (accountability), `DeanAudit.jsx` (filterable, paginated) |
+| Dean | `DeanAccounts.jsx` (logins, first passwords), `DeanOcr.jsx` (upload signed list → polled batch → record review/correct/confirm/dismiss → commit), `DeanClaims.jsx` (approve/reject), `DeanStudents.jsx` (directory, status changes), `DeanEvents.jsx`, `DeanClubs.jsx` (accountability), `DeanAudit.jsx` (filterable, paginated) |
 | HOD (`Hod.jsx`) | Read-only department directory with per-student points, ledger, requests and documents |
 
-`DeanOcr.jsx` (≈600 lines) is the largest screen. It displays the backend's issue codes, marks which issues block confirmation versus warn (display only; the backend decides), and never decides what may be awarded.
+The OCR review is the largest screen; `DeanOcr.jsx` only puts together the parts in `components/ocr/`. It displays the backend's issue codes, marks which issues block confirmation versus warn (display only; the backend decides), and never decides what may be awarded.
 
-The login page offers a dev-only quick-select of demo accounts (stripped from production builds). The Dean imports students from a CSV on the Students page (preview, then confirm).
+In the demo environment the login page offers a quick-select of demo accounts, and every page shows a banner. The Dean imports students from a CSV on the Students page (preview, then confirm).
 
 ---
 
@@ -351,11 +351,12 @@ The main files in `vtu-backend/tests/`:
 | `test_reports_clubs.py` | Export access, scope, formula safety; the club list importer |
 | `test_second_read.py` | Which text is read twice and which reading is used |
 | `test_integration.py` | End-to-end flows |
+| `test_accounts.py`, `test_db_accounts.py`, `test_real_environment.py` | Logins and passwords; the limited database account; the scripts that prepare the real database |
 | `test_db_safety.py` | The guards below |
 
-**Safety design:** `tests/conftest.py` derives `<db>_test` from the configured database, refuses any server except the project's Docker PostgreSQL (`localhost:5433`, `127.0.0.1:5433`, `db:5432`), refuses protected names (`vtu_ledger`, `postgres`, `template*`), creates and migrates a throw-away database for the session, uses a temp storage directory, and drops it afterwards. The application database is never created, migrated or seeded by tests.
+**Safety design:** `tests/conftest.py` derives `<db>_test` from the configured database, refuses any server except the project's Docker PostgreSQL (`localhost:5433`, `127.0.0.1:5433`, `db:5432`), refuses protected names (`vtu_ledger`, `vtu_ledger_frontend`, `vtu_ledger_real`, `postgres`, `template*`), creates and migrates a throw-away database for the session, uses a temp storage directory, and drops it afterwards. The application database is never created, migrated or seeded by tests.
 
-Run with `docker compose exec api pytest -q tests`.
+The commands are in `vtu-backend/README.md` ("Checks"). The website has Playwright tests in `vtu-ledger/e2e/`.
 
 ---
 
@@ -363,16 +364,17 @@ Run with `docker compose exec api pytest -q tests`.
 
 These are the places where the code, `CLAUDE.md` and the other docs do not line up. I'm listing them rather than smoothing them over.
 
-1. **PP-Structure is not used.** CLAUDE.md specifies "PaddleOCR + PP-Structure". The code uses PaddleOCR text detection/recognition only (`requirements-ocr.txt` has `paddleocr` and `paddlepaddle`, no PP-Structure/table model) and rebuilds tables with custom geometry code in `ocr/table.py`. It works for the expected `USN | NAME | POINTS` layout; heavily irregular tables would fail with `structure_issue`/`ExtractionError`. Switching to PP-Structure's table recognition would need approval and a new `Extractor` implementation (the interface makes that contained).
+1. **PP-Structure is not used** (accepted by the owner on 2026-12-26, CLAUDE.md 18.5). CLAUDE.md §2 and §9 specify "PaddleOCR + PP-Structure". The code uses PaddleOCR text detection/recognition only (`requirements-ocr.txt` has `paddleocr` and `paddlepaddle`, no PP-Structure/table model) and rebuilds tables with custom geometry code in `ocr/table.py`. It works for the expected `USN | NAME | POINTS` layout; heavily irregular tables would fail with `structure_issue`/`ExtractionError`. Switching to PP-Structure's table recognition would need approval and a new `Extractor` implementation (the interface makes that contained).
 2. **Proposed, not yet owner-approved OCR constant:** the 0.90 low-confidence threshold (hard-coded). The two ID formats were approved on 2026-12-26.
 3. **Clubs.** `app/data/clubs.json` was compiled from public search results, not from an official export, so it may be incomplete.
 4. **Rate limiting is per process and in-memory** (`ratelimit.py`); it resets on restart and does not work across multiple API instances.
 5. **OCR background work uses FastAPI background tasks** (owner-approved MVP choice). A restart loses an in-flight run; the `mark-failed` + retry path exists for exactly that.
 6. **Local file storage, not S3/R2** (owner-approved MVP choice); the `Storage` interface is in place for replacement.
-7. **Not implemented:** PDF reports and frontend tests. CSV and Excel exports exist.
+7. **Not implemented:** PDF reports. CSV and Excel exports exist.
 8. **Certificate OCR** (student form pre-fill) is not implemented (lower priority per CLAUDE.md).
 9. **HOD document scope** relies on the uploader being a student of the HOD's department or the document backing such a student's request/award; documents with no such link (e.g. a club-uploaded sheet) are not visible to HOD.
-10. **Legacy migrations** in `alembic/versions/` are unused but kept; `alembic.ini` points only at `versions_v2`.
+10. **A club whose last lead is disabled later** keeps the claims already waiting for it; the Dean appoints a new lead to clear them. New claims go to the Dean.
+11. **Legacy migrations** in `alembic/versions/` are unused but kept; `alembic.ini` points only at `versions_v2`.
 
 ---
 
@@ -392,5 +394,5 @@ These are the places where the code, `CLAUDE.md` and the other docs do not line 
 | 12 Dean verification and awarding | Done | `services/ocr.py` (`commit_batch`) |
 | 13 Ledger and vaults | Done | `document_scope`, `/ledger`, `/documents`, student vault UI |
 | 14 HOD and Dean dashboards | Done (directory/accountability views) | `Hod.jsx`, `Dean*.jsx` |
-| 15 Audit and exports | Audit done; **exports not done** | `routers/audit_log.py`, `DeanAudit.jsx` |
-| 16 Integration and testing | Backend suite present; frontend has no automated tests | `tests/` |
+| 15 Audit and exports | Done, except PDF reports | `routers/audit_log.py`, `routers/reports.py`, `DeanAudit.jsx` |
+| 16 Integration and testing | Server and browser tests, run by GitHub | `tests/`, `vtu-ledger/e2e/` |

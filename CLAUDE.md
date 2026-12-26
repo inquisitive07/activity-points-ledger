@@ -2212,7 +2212,7 @@ this file gives:
   Table                                   Detailed attribute count
   ------------------------------------- --------------------------
   DEPARTMENT                                                     2
-  STUDENT                                                        8
+  STUDENT                                                        9
   USER_ACCOUNT                                                   9
   POINT_REQUIREMENT                                              2
   CLUB                                                           3
@@ -2220,12 +2220,15 @@ this file gives:
   DOCUMENT                                                      11
   OCR_BATCH                                                     12
   OCR_RECORD                                                    12
-  POINT_REQUEST                                                 17
+  POINT_REQUEST                                                 18
   POINT_REQUEST_DOCUMENT                                         3
   POINT_LEDGER                                                  12
   POINT_LEDGER_DOCUMENT                                          4
   AUDIT_LOG                                                      9
-  **Total from detailed definitions**                      **117**
+  **Total from detailed definitions**                      **119**
+
+The source document gives 117. The two additions are `STUDENT.admission_number`
+and `POINT_REQUEST.claimed_event_name` (18.5).
 
 The detailed field-by-field definitions are preserved above. Do not add
 nine speculative columns merely to force the total to 126. The source's
@@ -2453,6 +2456,33 @@ they never define `INACTIVE` at all.
 -   An event can be attached once to a list uploaded without one. A row OCR
     missed can be added by the Dean with a reason; OCR's own fields stay
     empty. Decisions and reasons are kept in `AUDIT_LOG`; no column was added.
+
+**Claims that name an event (recorded 2026-12-26)**
+
+-   `POINT_REQUEST.claimed_event_name VARCHAR(200) NULL` exists, and
+    `POINT_REQUEST.event_id` may be NULL, but only for a `NEW_ACTIVITY`
+    claim that names an event not yet registered (migration `v2_0002`).
+    Such a claim goes to the Dean, who links the real event before
+    approving. An award always has an event.
+
+**Accounts, club events and environments (approved 2026-12-26)**
+
+-   The Dean creates HOD, Club Lead and student logins, disables them and
+    resets passwords. First passwords are random, shown once and changed
+    at the first sign-in. A password change or reset ends older sessions.
+    The Dean cannot disable their own login. The Dean's login is created
+    only with `scripts/create_dean.py`.
+-   Password events are read from `AUDIT_LOG`, as logouts are. No column
+    or table was added.
+-   The Dean may create events for a club as well as non-club events. That
+    club's leads can edit them. The Dean cannot edit events a lead created.
+-   A claim for an event of a club without an active Club Lead starts in
+    `PENDING_DEAN` instead of `PENDING_CLUB`.
+-   PaddleOCR without PP-Structure is accepted; `app/ocr/table.py` rebuilds
+    the tables. This replaces PP-Structure in sections 2, 9 and 17.2.
+-   Real data is in `vtu_ledger_real` and demo data in
+    `vtu_ledger_frontend`, each with its own files, JWT secret and limited
+    database account. The old `vtu_ledger` database is kept but not used.
 
 **Clubs (approved 2026-12-26)**
 

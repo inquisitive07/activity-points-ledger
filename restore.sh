@@ -17,7 +17,7 @@ cd "$(dirname "$0")"
 ROOT=$PWD; cd vtu-backend
 COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"
 db() { $COMPOSE exec -T db "$@"; }
-db pg_isready -q -U vtu -d postgres || { echo "ERROR: the database is not running. Start it with ./start.sh" >&2; exit 1; }
+db pg_isready -q -U vtu -d postgres </dev/null || { echo "ERROR: the database is not running. Start it with ./start.sh" >&2; exit 1; }
 STAMP=$(date +%Y%m%d%H%M%S)
 if [ "$MODE" = --replace ]; then
   echo "This replaces ALL data and files of the $NAME environment ($DATABASE) with the backup in $FROM."
@@ -28,6 +28,7 @@ fi
 # Always restore into something new first: the environment is touched only once that has worked.
 NEW_DB="restored_${NAME}_$STAMP"; NEW_VOLUME="vtu-restored-$NAME-$STAMP"
 db createdb -U vtu "$NEW_DB"
+db psql -q -U vtu -d postgres -c "REVOKE CONNECT ON DATABASE $NEW_DB FROM PUBLIC"
 db pg_restore -U vtu -d "$NEW_DB" --no-privileges --exit-on-error < "$FROM/$NAME.dump"
 docker volume create "$NEW_VOLUME" >/dev/null
 docker run --rm -i -v "$NEW_VOLUME:/files" postgres:16-alpine tar -C /files -xf - < "$FROM/$NAME-files.tar"

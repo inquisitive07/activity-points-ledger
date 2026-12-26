@@ -8,6 +8,16 @@ const PAGES = {
   [DEAN]: ['/dean', '/dean/ocr', '/dean/claims', '/dean/students', '/dean/events', '/dean/clubs', '/dean/accounts', '/dean/audit'],
 };
 
+test('the demo is marked, and wrong passwords are refused', async ({ page }) => {
+  await page.goto('/login');
+  await expect(page.getByRole('note')).toContainText('Demo data');
+  await page.getByLabel('Email, USN or admission number').fill(DEAN);
+  await page.getByLabel('Password', { exact: true }).fill('wrong password');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page).toHaveURL(/login/);
+});
+
 for (const [who, paths] of Object.entries(PAGES)) {
   test(`${who}: every page opens`, async ({ page }) => {
     await signIn(page, who);

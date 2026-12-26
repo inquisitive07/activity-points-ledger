@@ -10,7 +10,7 @@ from sqlalchemy.engine import URL
 # a container. Port 5432 on the Mac is the separate Homebrew server and is deliberately absent.
 ALLOWED_SERVERS = frozenset({("localhost", 5433), ("127.0.0.1", 5433), ("db", 5432)})
 # Never created, dropped or migrated by tests, whatever the configuration says.
-PROTECTED_DATABASES = frozenset({"vtu_ledger", "vtu_ledger_frontend", "postgres", "template0", "template1"})
+PROTECTED_DATABASES = frozenset({"vtu_ledger", "vtu_ledger_frontend", "vtu_ledger_real", "postgres", "template0", "template1"})
 EXPECTED_HEAD = "v2_0004"          # v2_0002 claimed_event_name, v2_0003 admission_number, v2_0004 DISCARDED
 _TEST_DB_NAME = re.compile(r"[a-z][a-z0-9_]*_test")
 

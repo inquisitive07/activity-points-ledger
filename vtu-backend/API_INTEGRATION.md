@@ -1,14 +1,13 @@
 # Frontend integration guide — RVCE Activity Points Ledger API
 
 For the React app in `vtu-ledger/`. Every endpoint and example here is implemented and covered by `tests/`. The
-interactive OpenAPI reference is at `http://localhost:8001/docs` (JSON at `/openapi.json`).
+interactive OpenAPI reference is at `http://localhost:8002/docs` (JSON at `/openapi.json`).
 
 ## 1. Basics
 
 | | |
 |---|---|
-| Base URL (development) | `http://localhost:8001` (the `api` container; see `README.md`) |
-| Base URL (frontend integration) | `http://localhost:8002` (`api-frontend`, database `vtu_ledger_frontend`; see `README.md`). The React app uses this via `VITE_API_BASE_URL` |
+| Base URL | `http://localhost:8002` (`api-frontend`; real or demo data, see `README.md`). The React app uses this via `VITE_API_BASE_URL` |
 | Format | JSON in and out, except uploads (`multipart/form-data`) and file downloads (the file's bytes) |
 | Points | Decimal **strings** with two places: `"10.00"`. Send numbers or strings; never use floats for totals |
 | Times | ISO 8601 UTC (`"2026-03-18T12:00:00Z"`); dates `"2026-03-18"`; times `"10:00:00"` |
@@ -38,6 +37,9 @@ POST /auth/login     {"email": "student@vtu.edu.in", "password": "vtu@123"}     
 - `expires_in` is seconds (default 8 h). After expiry, or after logout, requests get **401**: send the user to login.
 - `GET /auth/me` returns the `user` object again (use it to restore a session on page reload).
 - `POST /auth/logout` (Bearer) → **204**. That token is revoked server-side; discard it.
+- `user.must_change_password` true (a first password from the Dean): every other route answers 403 until
+  `POST /auth/change-password {"current_password", "new_password"}`, which returns a new token like login does.
+  A password change or reset, or disabling the account, ends its older tokens (401).
 - Login errors: 401 `Invalid email or password`, 403 disabled account, 429 after repeated failures.
 - Store the token in memory (or `sessionStorage`), not in a cookie.
 
@@ -70,7 +72,7 @@ A request that fails **without any status** (`fetch` rejects; the client reports
 means the API is down or the browser blocked a response from an origin missing in `CORS_ORIGINS`. It is never a
 server error, which always arrives as a real status.
 
-`GET /health` (no token) answers 200 `{"status": "ok", "database_revision", "expected_revision", "up_to_date": true}`
+`GET /health` (no token) answers 200 `{"status": "ok", "environment": "real"|"demo", "database_revision", "expected_revision", "up_to_date": true}`
 only when the database answers **and** is migrated to the revision the code expects; otherwise 503
 `{"status": "schema_out_of_date", ...}` with a `detail` naming both revisions (apply `alembic upgrade head`).
 
@@ -133,7 +135,8 @@ GET   /clubs/accountability DEAN: per club {open_club_issues, pending_dean_issue
 ```
 `POST /events` body: `event_name` (required), `event_date` (required), `academic_year` (required, `"2026-27"`),
 optional `description, start_time, end_time, venue, registration_url (http/https), standard_points`.
-"Publish event" in the club screen is two calls: `POST /events`, then `POST /events/{id}/status` `PUBLISHED`.
+The Dean may send `club_id` to create the event for a club (404 unknown club; a lead naming another club gets 403); that
+club's leads can then edit it. The Dean cannot edit events a lead created. "Publish event" in the club screen is two calls: `POST /events`, then `POST /events/{id}/status` `PUBLISHED`.
 Students may submit requests for `PUBLISHED` and `COMPLETED` events; filter the claim form's event list on
 `event_status`. Accountability counts only `MISSING_FROM_LIST` and `CORRECTION` requests.
 
@@ -159,7 +162,7 @@ POST /requests/{id}/documents       the requesting student  {"document_id": 12} 
 - `CORRECTION` requires `correction_of_ledger_id` (an ACTIVE award of the student for that event);
   `MISSING_FROM_LIST` is for club events only. One open request per student and event; no request if an ACTIVE award
   exists (use CORRECTION or attach evidence instead).
-- Club events start in `PENDING_CLUB`, non-club events in `PENDING_DEAN`. A rejection needs a `comment` (422 without).
+- Club events start in `PENDING_CLUB`; non-club events, and events of a club without an active lead, in `PENDING_DEAN`. A rejection needs a `comment` (422 without).
 - `ledger_id` is set once APPROVED. `document_count` counts attached, non-deleted documents.
 - Status flow: `PENDING_CLUB -> PENDING_DEAN -> APPROVED | REJECTED`; `WITHDRAWN` by the student while pending;
   `RESOLVED` only by a committed signed list (OCR). Terminal states never change (409).
@@ -332,3 +335,15 @@ Entities keyed by text (user accounts, students) use `entity_id = 0`; the email 
 | Dean · Students | `GET /students`, `POST /students/{usn}/status`, `POST /students/{usn}/assign-usn`, `/students/import/mappings`, `/students/import/preview`, `/students/import/commit` |
 | Dean · Audit & Reports | `GET /students` (completion report), `GET /reports/*`, `GET /audit` |
 | HOD · Department Directory | `GET /students?q=`, `GET /students/{usn}`, `GET /documents?usn=` |
+
+## Accounts (Dean only)
+
+| Call | Purpose |
+|---|---|
+| `GET /accounts?...`, `GET /accounts/summary` | logins, and which departments, clubs and students have none |
+| `POST /accounts` | one HOD, Club Lead or student login; the answer holds the first password, **once** |
+| `POST /accounts/students/preview`, `POST /accounts/students` | logins for a whole batch; the second answers with the passwords, once |
+| `POST /accounts/{email}/reset-password` | a new first password, once |
+| `POST /accounts/{email}/status` | `ACTIVE` or `DISABLED`; the Dean cannot disable their own login |
+
+Never store or log these passwords in the client. The Dean's own login is made with `scripts/create_dean.py`.

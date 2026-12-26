@@ -2,17 +2,19 @@ import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { DEMO_ACCOUNTS, DEMO_PASSWORD, DEMO_ROLE_EXAMPLES } from '../dev/demoAccounts.js';
+import { useEnvironment } from '../hooks/useEnvironment.js';
 import { HOME } from '../nav.js';
 import { Eye, EyeOff, GraduationCap } from 'lucide-react';
 import { APP_NAME } from '../brand.js';
 import { BTN, INPUT, Field, Notice } from '../components/ui.jsx';
 
-// Quick-select is a development convenience only; `import.meta.env.DEV` is false in `npm run build`.
-const SHOW_DEMO = import.meta.env.DEV;
 // The backend decides what a USN may sign in to (student accounts only); this only checks the shape before sending.
 const USN_SHAPE = /^[A-Za-z0-9]{8,20}$/;
 
 export default function Login() {
+  // Quick-select only in the demo environment and never in a production build (`import.meta.env.DEV` is false there).
+  const isDemo = useEnvironment() === 'demo';
+  const showDemo = import.meta.env.DEV && isDemo;
   const { login, notice, clearNotice } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
@@ -47,7 +49,7 @@ export default function Login() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-warm px-4 py-10">
-      <div className={`grid w-full gap-6 ${SHOW_DEMO ? 'max-w-4xl md:grid-cols-2' : 'max-w-sm'}`}>
+      <div className={`grid w-full gap-6 ${showDemo ? 'max-w-4xl md:grid-cols-2' : 'max-w-sm'}`}>
         <div>
           <div className="mb-6 flex items-center gap-3">
             <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary text-white" aria-hidden="true"><GraduationCap size={22} /></span>
@@ -73,11 +75,11 @@ export default function Login() {
             <button className={`${BTN} w-full`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
           </form>
         </div>
-        {SHOW_DEMO && (
-          <aside className="self-end rounded-xl border border-dashed border-primary/30 bg-white p-5" aria-label="Development accounts">
+        {showDemo && (
+          <aside className="self-end rounded-xl border border-dashed border-primary/30 bg-white p-5" aria-label="Demo accounts">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-sm font-semibold text-ink">Development accounts</div>
-              <span className="rounded-full bg-primary-tint px-2 py-0.5 text-[11px] font-medium text-primary-dark">Dev build only</span>
+              <div className="text-sm font-semibold text-ink">Demo accounts</div>
+              <span className="rounded-full bg-primary-tint px-2 py-0.5 text-[11px] font-medium text-primary-dark">Demo only</span>
             </div>
             <p className="mb-3 mt-1 text-xs text-mute">Fills the form; sign-in still checks the API. Shared password: <span className="font-mono">{DEMO_PASSWORD}</span>.</p>
             <div className="space-y-1">

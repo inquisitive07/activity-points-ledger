@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     ocr_preprocess: bool = True
     ocr_debug_dir: str = ""
     # Load the OCR models in the background when the API starts, so the first document does not wait for them.
+    # "real" or "demo": shown by /health, so the website can mark the demo clearly.
+    app_environment: str = "demo"
     ocr_preload: bool = False
     # Pages read at the same time, each by its own single-threaded engine (0 = half the CPUs, at most 4). More pages at
     # once is much faster than more threads per page; each engine needs roughly 0.5 GB of memory.

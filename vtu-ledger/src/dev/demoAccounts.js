@@ -11,7 +11,7 @@ export const DEMO_PASSWORD = 'vtu@123';
 // One working example per role: [role, who, identifier]
 export const DEMO_ROLE_EXAMPLES = [
   ['Student', 'Aarav Sharma (USN sign-in)', '1RV22CS001'],
-  ['Club Lead', 'Robotics Club', 'club@vtu.edu.in'],
+  ['Club Lead', 'Astra Robotics (robotics)', 'club@vtu.edu.in'],
   ['HOD', 'Computer Science and Engineering', 'hod@vtu.edu.in'],
   ['Dean', 'Dean', 'dean@vtu.edu.in'],
 ];
