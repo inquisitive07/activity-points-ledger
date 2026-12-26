@@ -462,7 +462,7 @@ function NewClaim({ events, student, requests, initialEvent }) {
         )}
         <Card title="What happens next">
           <ol className="space-y-3 text-sm">
-            <li className="flex gap-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary-tint text-xs font-semibold text-primary-dark">1</span><span>{selected ? (selected.club_id ? `${selected.club_name} checks your request and evidence.` : 'Non-club activity: no club review.') : 'For a club event, the club checks your request first.'}</span></li>
+            <li className="flex gap-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary-tint text-xs font-semibold text-primary-dark">1</span><span>{selected ? (selected.club_id ? `${selected.club_name} checks your request and evidence. If it has no lead at the moment, the Dean does.` : 'Non-club activity: no club review.') : 'For a club event, the club checks your request first.'}</span></li>
             <li className="flex gap-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary-tint text-xs font-semibold text-primary-dark">2</span><span>The Dean makes the final decision.</span></li>
             <li className="flex gap-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary-tint text-xs font-semibold text-primary-dark">3</span><span>If approved, an official award appears in your ledger.</span></li>
           </ol>

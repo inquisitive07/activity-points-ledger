@@ -42,7 +42,6 @@ export function useFocusTrap(ref, active, { onEscape, initialFocus } = {}) {
       if (i >= 0) stack.splice(i, 1);
       if (previous instanceof HTMLElement && document.contains(previous)) previous.focus({ preventScroll: true });
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 }
 

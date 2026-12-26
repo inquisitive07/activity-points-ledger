@@ -1,0 +1,49 @@
+# Runs on every push and pull request. The real-OCR tests (-m ocr_engine) need the PaddleOCR models and stay local.
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  DB_PASSWORD: only-for-this-run
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    services:
+      db: &db
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: vtu, POSTGRES_PASSWORD: only-for-this-run, POSTGRES_DB: vtu_ledger }
+        ports: ['5433:5432']            # tests/db_safety.py accepts only this port
+        options: --health-cmd "pg_isready -U vtu" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12', cache: pip, cache-dependency-path: vtu-backend/requirements*.txt }
+      - run: pip install -r requirements.txt -r requirements-test.txt
+        working-directory: vtu-backend
+      - run: python -m pytest -q -m "not ocr_engine"
+        working-directory: vtu-backend
+        env:
+          DATABASE_URL: postgresql+psycopg://vtu:only-for-this-run@localhost:5433/vtu_ledger
+  website:
+    runs-on: ubuntu-latest
+    services:
+      db: *db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12', cache: pip, cache-dependency-path: vtu-backend/requirements*.txt }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: vtu-ledger/package-lock.json }
+      - run: pip install -r vtu-backend/requirements.txt -r vtu-backend/requirements-test.txt
+      - run: npm ci && npm run lint && npm run build && npm audit --audit-level=high
+        working-directory: vtu-ledger
+      - run: npx playwright install --with-deps chromium && npm run test:e2e
+        working-directory: vtu-ledger
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: browser-tests, path: vtu-ledger/playwright-report }
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 vtu-backend/scripts/check_private_data.py

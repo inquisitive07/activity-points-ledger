@@ -1,0 +1,5 @@
+# Image libraries for the tests that draw or crop pages, without the OCR engine itself (requirements-ocr.txt brings its own).
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+pypdfium2==5.16.0

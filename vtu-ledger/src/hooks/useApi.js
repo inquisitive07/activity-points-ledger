@@ -27,7 +27,6 @@ export function useApi(fetcher, deps = [], { enabled = true } = {}) {
       },
     );
     return () => ctrl.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, enabled, nonce]);
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);

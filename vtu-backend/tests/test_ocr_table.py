@@ -286,6 +286,13 @@ def test_row_confidence_is_the_lowest_cell_confidence():
     (["S.No", "USN", "Student Name", "Activity Points"], ["serial", "usn", "name", "points"]),
     (["Sl.", "NAME", "POINTS", "USN"], ["serial", "name", "points", "usn"]),
     (["Sr No USN Name Points"], ["serial", "usn", "name", "points"]),
+    (["Serial No.", "Name", "USN", "Activity Points", "Category"], ["serial", "name", "usn", "points", "other"]),
+    (["Serial No. Name USN Activity Points Category"], ["serial", "name", "usn", "points", "other"]),
+    (["Serial No. Name", "USN", "Activity Points Category"], ["serial", "name", "usn", "points", "other"]),
+    (["USN", "Name", "Dept.", "Points", "Signature"], ["usn", "name", "other", "points", "other_2"]),
+    (["Team Name", "Student Name", "USN", "Points"], ["other", "name", "usn", "points"]),
+    (["Team Name", "USN", "Points"], ["name", "usn", "points"]),                      # the only name there is
+    (["Name (TEDx Members)", "USN", "Activity Points"], ["name", "usn", "points"]),
 ])
 def test_header_order(texts, order):
     visual = [cell(t, 60 + 200 * i, 100, w=150) for i, t in enumerate(texts)]
@@ -468,3 +475,58 @@ def test_row_confidence_ignores_cells_that_give_no_value():
     row = rows_from_lines(lines, 1).rows[-1]
     assert row.usn == "1RV22CS010" and row.confidence == 0.99
     assert sorted(c["confidence"] for c in row.raw["cells"])[:2] == [0.31, 0.52]
+
+
+# --- columns this project does not use -------------------------------------------------------------------------------
+
+EXTRA = {"serial": 60, "name": 200, "usn": 640, "points": 900, "other": 1100}
+PEOPLE = [("Aarav Sharma", "1RV22CS001"), ("Diya Nair", "1RV22CS002"), ("Ishita Rao", "1RV22CS003"),
+          ("Sanjay Volunteer", "1RV22CS004")]                      # a surname that looks like a role
+
+
+def names_of(lines):
+    return [(r.name, r.points) for r in rows_from_lines(lines, 1).rows]
+
+
+def extra_rows(word="Participant", merged_serial=False):
+    out = []
+    for i, (name, usn) in enumerate(PEOPLE):
+        y = 200 + 40 * i
+        values = {"name": f"{i + 1} {name}"} if merged_serial else {"serial": i + 1, "name": name}
+        out += table_row({k: v for k, v in EXTRA.items() if k in values or k in ("usn", "points")} , y, **values,
+                         usn=usn, points="15")
+        if word:
+            out.append(cell(word, EXTRA["other"], y))
+    return out
+
+
+def extra_header(last):
+    texts = [("Sl No", "serial"), ("Name", "name"), ("USN", "usn"), ("Points", "points"), (last, "other")]
+    return [cell(t, EXTRA[k], 100) for t, k in texts if t]
+
+
+@pytest.mark.parametrize("merged_serial", [False, True])
+@pytest.mark.parametrize("word", ["Participant", "ISE", None])
+def test_a_named_extra_column_never_reaches_the_name(word, merged_serial):
+    got = names_of(extra_header("Category") + extra_rows(word, merged_serial))
+    assert got == [(name, "15") for name, _ in PEOPLE]
+
+
+def test_a_mostly_empty_signature_column_keeps_the_column_positions():
+    lines = extra_header("Signature") + extra_rows(None) + [cell("Aarav", EXTRA["other"], 200)]
+    result = rows_from_lines(lines, 1)
+    assert result.metadata["row_methods"] == {"geometry": 4, "tokens": 0}
+    assert [r.name for r in result.rows] == [name for name, _ in PEOPLE]
+    assert result.rows[0].raw["columns"]["other"] == "Aarav"
+
+
+def test_a_role_word_is_left_out_only_from_its_own_cell_right_of_the_points():
+    assert names_of(extra_header(None) + extra_rows("Participant", True)) == [(name, "15") for name, _ in PEOPLE]
+    # not a role word: it stays, for the Dean to see
+    assert names_of(extra_header(None) + extra_rows("Kumar", True))[0][0] == "Aarav Sharma Kumar"
+
+
+def test_merged_rows_end_at_their_points_when_a_column_follows():
+    lines = [cell("Sl No Name USN Points Category", 60, 100, w=900)] + [
+        cell(f"{i + 1} {name} {usn} 15 Sem 3 Volunteer", 60, 200 + 40 * i, w=900) for i, (name, usn) in enumerate(PEOPLE)]
+    assert names_of(lines) == [(name, "15") for name, _ in PEOPLE]

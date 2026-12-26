@@ -32,7 +32,6 @@ export function useStudentFilters() {
     if (q.trim() === search) return undefined;
     const t = setTimeout(() => setParam('q', q.trim()), 300);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
 
   const query = useMemo(() => ({

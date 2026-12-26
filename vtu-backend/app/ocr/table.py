@@ -30,12 +30,18 @@ column), or by both. With one ID column, whatever it is called, that column is t
 IDs in one cell, the first is the row's `usn` and the other its `alt_id`; an empty or unusable USN cell leaves the
 admission number as the row's `usn`. Which student they mean is decided by validation, never here.
 
+Other columns. A list may have columns this project does not use (category, role, department, signature). A header that
+names one gives it a place of its own in the order, so its text never ends up in the name; it may be empty on any row.
+Where the header does not name it, only a role word ("Participant", "Volunteer") standing in its own cell to the right of
+the points is left out. Anything else stays in the name for the Dean to see: a real surname is never cut.
+
 Nothing here corrects anything the engine read. A USN is passed on exactly as read, so a misread USN is caught by
 validation (app/ocr/validation.py) and settled by the Dean.
 """
 import math
 import re
 from dataclasses import dataclass
+from itertools import combinations
 from statistics import median
 
 from app.ocr.base import ExtractedRow, Extraction, ExtractionError
@@ -43,6 +49,7 @@ from app.ocr.usn_policy import usn_format_ok
 
 ROLE_SERIAL, ROLE_NAME, ROLE_USN, ROLE_POINTS = "serial", "name", "usn", "points"
 ROLE_ADMISSION = "admission"                                 # a second ID column; see "Two student IDs" above
+ROLE_OTHER = "other"                                         # columns not used here: "other", "other_2", ...
 DEFAULT_ORDER = (ROLE_USN, ROLE_NAME, ROLE_POINTS)          # used when the order is unknown
 
 _SERIAL = re.compile(r"\d{1,4}\.?")
@@ -59,6 +66,10 @@ _HEADER_ROLES = (
     (ROLE_ADMISSION, re.compile(r"\bSIN\b|\bADMISSION\b|\bADMN?\b")),
     (ROLE_POINTS, re.compile(r"POINT")),
 )
+_OTHER_HEADER = re.compile(r"\b(?:CATEGORY|ROLE|DESIGNATION|POSITION|DEPT|DEPARTMENT|BRANCH|SECTION|SEM|SEMESTER|SIGN|SIGNATURE|"
+                           r"REMARKS?|E-?MAIL|PHONE|MOBILE|CONTACT)\b")
+_OTHER_NAME = re.compile(r"\b(?:TEAM|EVENT|CLUB|COLLEGE|DEPT|DEPARTMENT|BRANCH)\.?\s*NAME\b")     # not the student's name
+_ROLE_WORD = re.compile(r"(?:STUDENT\s+)?(?:PARTICIPANT|VOLUNTEER|ORGANI[SZ]ER|CO-?ORDINATOR|WINNER|RUNNER[\s-]?UP)S?", re.I)
 
 
 @dataclass
@@ -232,6 +243,10 @@ def _visual_rows(lines: list[TextLine], info: dict | None = None) -> list[list[T
 
 # --- header -----------------------------------------------------------------------------------------------------
 
+def _is_other(role: str) -> bool:
+    return role.startswith(ROLE_OTHER)
+
+
 def _is_header(text: str) -> bool:
     words = text.upper()
     has_id = "USN" in words or bool(dict(_HEADER_ROLES)[ROLE_ADMISSION].search(words))
@@ -244,17 +259,29 @@ _ONE_ID_COLUMN = re.compile(r"(?:USN|SIN|ADMISSION(?:\s*(?:NO|NUMBER))?\.?)\s*(?
 
 def header_order(visual: list[TextLine]) -> tuple[str, ...]:
     """The column roles of a header row, left to right. A line naming several columns contributes them in the order
-    they are written; a role named twice counts once."""
+    they are written; a role named twice counts once. Columns that are not used here are "other", "other_2", ..."""
+    texts = [_ONE_ID_COLUMN.sub("USN", line.text.upper()) for line in visual]   # "USN / Admission No" is one column
+    student_name = any("NAME" in _OTHER_NAME.sub("", text) for text in texts)
     found = []
-    for line in visual:
-        text = _ONE_ID_COLUMN.sub("USN", line.text.upper())         # "USN / Admission No" heads one column, not two
-        for role, pattern in _HEADER_ROLES:
-            match = pattern.search(text)
-            if match:
-                found.append((line.box[0], match.start(), role))
+    for line, text in zip(visual, texts):
+        roles = [(match.start(), role) for role, pattern in _HEADER_ROLES if (match := pattern.search(text))]
+        if student_name and [role for _, role in roles] == [ROLE_NAME] and _OTHER_NAME.search(text):
+            roles = [(0, ROLE_OTHER)]                               # "Team Name" beside "Student Name"
+        else:                                                       # in its own cell, or in a merged header line
+            others = [(match.start(), ROLE_OTHER) for match in _OTHER_HEADER.finditer(text)]
+            if not roles:
+                roles = others[:1]
+            elif len(roles) > 1:
+                roles += others
+            elif roles[0][1] == ROLE_POINTS:                        # "Activity Points Category" is two columns
+                roles += [other for other in others if other > roles[0]]
+        found += [(line.box[0], start, role) for start, role in roles]
     order: list[str] = []
     for _, _, role in sorted(found):
-        if role not in order:
+        if role == ROLE_OTHER:
+            others = sum(map(_is_other, order))
+            order.append(f"{ROLE_OTHER}_{others + 1}" if others else ROLE_OTHER)
+        elif role not in order:
             order.append(role)
     if ROLE_USN not in order:                                       # only an admission-number column: it is the ID column
         order = [ROLE_USN if role == ROLE_ADMISSION else role for role in order]
@@ -320,9 +347,32 @@ def _issue(usn, name, points) -> str | None:
     return None
 
 
+def _without_trailing_columns(tokens: list[str], order: tuple[str, ...]) -> list[str]:
+    """When the header names unused columns after the points, and the USN and name come before them, the row ends at its
+    points: the first plain number after the USN (or after the name that follows it)."""
+    if not (order and _is_other(order[-1]) and {ROLE_USN, ROLE_NAME, ROLE_POINTS} <= set(order)):
+        return tokens
+    usn, name, points = (order.index(role) for role in (ROLE_USN, ROLE_NAME, ROLE_POINTS))
+    at = next((i for i, t in enumerate(tokens) if _usn_shaped(t)), None)
+    if points < max(usn, name) or at is None:
+        return tokens
+    start = at + (2 if name > usn else 1)
+    end = next((i for i in range(start, len(tokens)) if _POINTS_NUMBER.fullmatch(tokens[i])), None)
+    return tokens if end is None else tokens[:end + 1]
+
+
+def _without_role_word(cells: list[TextLine]) -> list[TextLine]:
+    """The row's cells without a role word that stands alone at its right end, directly after a cell of points."""
+    if (len(cells) >= 3 and _ROLE_WORD.fullmatch(cells[-1].text.strip())
+            and _POINTS_NUMBER.fullmatch(cells[-2].text.strip()) and cells[-1].box[0] >= cells[-2].box[2]):
+        return cells[:-1]
+    return cells
+
+
 def _parse_tokens(tokens: list[str], order: tuple[str, ...]) -> ParsedRow:
     # "RVCE24BCS101/1RV24CS001" is two IDs, not one malformed token.
     tokens = [part for t in tokens for part in (_two_ids(t) or [t])]
+    tokens = _without_trailing_columns(tokens, order)
     serial = None
     if tokens and _is_serial(tokens[0]) and ((ROLE_SERIAL in order and len(tokens) >= 2) or len(tokens) > 3):
         serial, tokens = tokens[0], tokens[1:]                  # leading serial-number column
@@ -441,10 +491,22 @@ def _clean_row(cells: list[TextLine], order: tuple[str, ...]) -> bool:
 
 
 def _learn_anchors(rows: list[list[TextLine]], order: tuple[str, ...]) -> dict[str, float] | None:
-    clean = [r for r in rows if _clean_row(r, order)]
-    if len(clean) < MIN_CLEAN_ROWS:
+    """Left edge of each column. Unused columns are often empty (a signature nobody gave), so a row that lacks some of
+    them is clean too; one that is always empty gets no edge."""
+    others = [role for role in order if _is_other(role)]
+    layouts = [tuple(role for role in order if role not in absent)
+               for n in range(len(others) + 1) for absent in combinations(others, n)]
+    lefts: dict[str, list[float]] = {role: [] for role in order}
+    clean = 0
+    for r in rows:
+        layout = next((l for l in layouts if _clean_row(r, l)), None)
+        if layout:
+            clean += 1
+            for role, cell in zip(layout, r):
+                lefts[role].append(cell.box[0])
+    if clean < MIN_CLEAN_ROWS:
         return None
-    return {role: median(r[i].box[0] for r in clean) for i, role in enumerate(order)}
+    return {role: median(found) for role, found in lefts.items() if found}
 
 
 # --- document ---------------------------------------------------------------------------------------------------
@@ -488,7 +550,9 @@ def rows_from_lines(lines: list[TextLine], pages: int) -> Extraction:
             anchors = anchors_for[row_order]
             parsed = _parse_by_geometry(cells, anchors) if anchors and len(cells) > 1 else None
             if parsed is None:
-                parsed = _parse_tokens(text.split(), row_order)
+                kept = _without_role_word(cells)
+                parsed = _parse_tokens(text.split() if len(kept) == len(cells) else
+                                       " ".join(l.text for l in kept).split(), row_order)
             if not _is_participant(parsed):
                 unparsed.append({"page_number": page, "text": text, "reason": _rejection_reason(parsed)})
                 continue
