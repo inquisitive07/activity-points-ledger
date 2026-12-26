@@ -23,12 +23,31 @@ fi
 echo "running"
 
 say "Settings"
+value() { sed -n "s|^$2=||p" "$1" | tail -1; }     # value FILE KEY
+put() {                                           # put FILE KEY VALUE: replace the line, or add it
+  local tmp; tmp=$(mktemp "$1.XXXXXX")            # private (0600) and in the same folder
+  awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { if (!d) print k "=" v; d = 1; next } { print } END { if (!d) print k "=" v }' "$1" > "$tmp"
+  mv "$tmp" "$1"
+}
 new_env() {                                       # template -> private env file with its own random JWT secret
   [ -f "$2" ] && return
-  (umask 077; sed "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" "$1" > "$2"); echo "created $2"
+  (umask 077; cat "$1" > "$2"); put "$2" JWT_SECRET "$(openssl rand -hex 32)"; echo "created $2"
 }
 new_env vtu-backend/.env.example vtu-backend/.env
 new_env vtu-backend/.env.frontend.example vtu-backend/.env.frontend
+chmod 600 vtu-backend/.env vtu-backend/.env.frontend
+[ -n "$(value vtu-backend/.env DB_PASSWORD)" ] || { put vtu-backend/.env DB_PASSWORD "$(openssl rand -hex 24)"; echo "new database password"; }
+OWNER="postgresql+psycopg://vtu:$(value vtu-backend/.env DB_PASSWORD)@db:5432"
+put vtu-backend/.env DATABASE_URL "$OWNER/vtu_ledger"
+app_env() {                                       # app_env FILE ACCOUNT DATABASE: the API's own account, and the owner for migrations
+  case "$(value "$1" DATABASE_URL)" in
+    *"://$2:APP_PASSWORD@"*) ;;                   # straight from the template
+    *"://$2:"*) put "$1" MIGRATION_DATABASE_URL "$OWNER/$3"; return ;;
+  esac
+  put "$1" DATABASE_URL "postgresql+psycopg://$2:$(openssl rand -hex 24)@db:5432/$3"
+  put "$1" MIGRATION_DATABASE_URL "$OWNER/$3"
+}
+app_env vtu-backend/.env.frontend ledger_demo vtu_ledger_frontend
 [ -f vtu-ledger/.env ] || { cp vtu-ledger/.env.example vtu-ledger/.env; echo "created vtu-ledger/.env"; }
 echo "ok"
 
@@ -38,6 +57,8 @@ COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"
 say "Database"
 $COMPOSE up -d --wait db
 psql() { $COMPOSE exec -T db psql -U vtu -v ON_ERROR_STOP=1 "$@"; }
+# Keep the owner's password equal to .env (inside the container no password is needed). Through stdin: never in `ps`.
+echo "ALTER ROLE vtu PASSWORD '$(value .env DB_PASSWORD)'" | psql -q -d postgres
 if [ "$(psql -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname = 'vtu_ledger_frontend'")" != 1 ]; then
   psql -d postgres -c 'CREATE DATABASE vtu_ledger_frontend'
 fi

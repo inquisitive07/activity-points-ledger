@@ -5,6 +5,7 @@ Tests that need PostgreSQL use the `db_engine` / `db` fixtures. The first such t
 again when the session ends. The app database (vtu_ledger) is never created, dropped, migrated or seeded by tests.
 See tests/db_safety.py for the guards.
 """
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -30,6 +31,8 @@ TEST_DB = TEST_URL.database
 settings.database_url = TEST_URL.render_as_string(hide_password=False)
 STORAGE_DIR = Path(tempfile.mkdtemp(prefix="vtu-test-storage-"))
 settings.storage_dir = str(STORAGE_DIR)
+settings.migration_database_url = ""
+settings.jwt_secret = secrets.token_hex(32)
 
 import app.db  # noqa: E402  (must follow the override above)
 

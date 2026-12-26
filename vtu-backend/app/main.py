@@ -17,9 +17,8 @@ from app.ocr import get_extractor
 from app.routers import (audit_log, auth, claims, departments, documents, events, ledger, ocr, reports,
                          student_import, students)
 
-if settings.jwt_secret == "change-me-in-production" or len(settings.jwt_secret) < 32:
-    logging.getLogger("app").warning("JWT_SECRET is the default or shorter than 32 characters; "
-                                     "set a long random value outside local development.")
+if settings.jwt_secret_problem:
+    raise RuntimeError(settings.jwt_secret_problem)
 
 
 @asynccontextmanager

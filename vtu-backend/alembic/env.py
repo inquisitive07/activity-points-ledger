@@ -6,13 +6,15 @@ from app.db import Base
 import app.models  # noqa: F401  (registers tables)
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# The owner account when there is one: the API's own account may not change the schema (scripts/db_roles.py).
+URL = settings.migration_database_url or settings.database_url
+config.set_main_option("sqlalchemy.url", URL.replace("%", "%%"))
 target_metadata = Base.metadata
 
 
 def run_migrations_offline():
     """`alembic upgrade head --sql`: print the SQL instead of connecting to a database."""
-    context.configure(url=settings.database_url, target_metadata=target_metadata, literal_binds=True,
+    context.configure(url=URL, target_metadata=target_metadata, literal_binds=True,
                       dialect_opts={"paramstyle": "named"})
     with context.begin_transaction():
         context.run_migrations()

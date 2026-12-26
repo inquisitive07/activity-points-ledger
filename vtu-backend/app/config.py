@@ -5,6 +5,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 DEV_CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 
 
+DEFAULT_JWT_SECRET = "change-me-in-production"
+
+
 def parse_origins(value: str) -> list[str]:
     """Comma-separated origins -> list. Every origin must be explicit http(s); "*" is refused."""
     origins = [o.strip().rstrip("/") for o in value.split(",") if o.strip()]
@@ -17,9 +20,11 @@ def parse_origins(value: str) -> list[str]:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # Default targets the Docker database from the Mac (host port 5433). Inside Docker, .env overrides this with db:5432.
-    database_url: str = "postgresql+psycopg://vtu:vtu_dev_password@localhost:5433/vtu_ledger"
-    jwt_secret: str = "change-me-in-production"
+    # The API's own, limited account (scripts/db_roles.py). No password is built in: start.sh writes the private .env files.
+    database_url: str = "postgresql+psycopg://vtu@localhost:5433/vtu_ledger"
+    # The owner account, for migrations and scripts/db_roles.py only. The API process never receives it.
+    migration_database_url: str = ""
+    jwt_secret: str = DEFAULT_JWT_SECRET
     access_token_minutes: int = 480
     # Private local file storage for uploads (MVP). Object storage (S3-compatible) is a later phase.
     storage_dir: str = "./storage"
@@ -63,6 +68,12 @@ class Settings(BaseSettings):
         if v < 1:
             raise ValueError("OCR_STALE_MINUTES must be at least 1")
         return v
+
+    @property
+    def jwt_secret_problem(self) -> str:
+        """Why the API must not start with this secret ("" = fine): anyone could sign tokens with a known or short one."""
+        weak = self.jwt_secret.startswith(("change-me", "replace-with")) or len(self.jwt_secret) < 32
+        return "JWT_SECRET must be a random value of at least 32 characters (run ./start.sh, or: openssl rand -hex 32)" if weak else ""
 
     @property
     def cors_origin_list(self) -> list[str]:
