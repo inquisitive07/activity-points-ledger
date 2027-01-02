@@ -65,7 +65,7 @@ def test_rows_of_transformed_pages_are_found():
         assert [page.shape[1], page.shape[0]] == done.report["processed_size"], name
         boxes = text_rows(done.image)
         assert len(boxes) == ROWS, name
-        scale = np.mean([b[3] - b[1] for b in boxes]) / np.mean([b[3] - b[1] for b in text_rows(sheet())])
+        scale = np.mean([b[2] - b[0] for b in boxes]) / np.mean([b[2] - b[0] for b in text_rows(sheet())])
         for i in (0, 5, ROWS - 1):
             jpg, shows = evidence.picture(page, trusted, {"cells": [{"box": boxes[i], "confidence": .99}]}, "row", .9)
             assert shows == "row", (name, i)

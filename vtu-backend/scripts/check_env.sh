@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Read-only preflight: React (5173) -> API (8002) -> the database of the chosen environment.
-# Run from vtu-backend/:  ./scripts/check_demo_env.sh [vtu_ledger_real | vtu_ledger_frontend]   (default: the demo)
+# Read-only preflight: React (5173) -> API (8002) -> the presentation database.
+# Run from vtu-backend/:  ./scripts/check_env.sh [database]   (default: vtu_ledger_main)
 # It changes nothing: no migration, no restart, no login. Each failed check prints the fix.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 API=http://localhost:8002
 ORIGIN=http://localhost:5173
 COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"
-DATABASE=${1:-vtu_ledger_frontend}
+DATABASE=${1:-vtu_ledger_main}
 fail=0
 ok()  { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n        fix: %s\n' "$1" "$2"; fail=1; }
@@ -19,11 +19,11 @@ env_url=$(grep -E '^VITE_API_BASE_URL=' ../vtu-ledger/.env 2>/dev/null | tail -1
 if [ "$env_url" = "$API" ]; then ok "vtu-ledger/.env VITE_API_BASE_URL=$API"
 else bad "vtu-ledger/.env VITE_API_BASE_URL is '${env_url:-unset}'" "set VITE_API_BASE_URL=$API, then restart npm run dev"; fi
 
-# 2. The api-frontend container must use the chosen database.
+# 2. The api-frontend container must use that database.
 db_name=$($COMPOSE exec -T api-frontend sh -c 'echo "${DATABASE_URL##*/}"' 2>/dev/null | tr -d '\r')
 if [ "$db_name" = "$DATABASE" ]; then ok "api-frontend uses database $DATABASE"
 elif [ -z "$db_name" ]; then bad "api-frontend container is not running" "run ./start.sh"
-else bad "api-frontend uses database '$db_name'" "run ./start.sh (real) or ./start.sh --demo"; fi
+else bad "api-frontend uses database '$db_name'" "run ./start.sh"; fi
 
 # 3. /health: the database answers AND its schema matches the code (503 = a migration is pending).
 health=$(curl -s -m 10 -w '\n%{http_code}' "$API/health" 2>/dev/null)
@@ -41,7 +41,7 @@ allowed=$(curl -s -m 10 -o /dev/null -D - -X OPTIONS "$API/requests" -H "Origin:
   -H 'Access-Control-Request-Method: GET' -H 'Access-Control-Request-Headers: authorization' 2>/dev/null \
   | tr -d '\r' | awk -F': ' 'tolower($1)=="access-control-allow-origin"{print $2}')
 if [ "$allowed" = "$ORIGIN" ]; then ok "CORS allows $ORIGIN"
-else bad "CORS does not allow $ORIGIN" "add $ORIGIN to CORS_ORIGINS in .env.real or .env.frontend, then restart api-frontend"; fi
+else bad "CORS does not allow $ORIGIN" "add $ORIGIN to CORS_ORIGINS in .env.main, then restart api-frontend"; fi
 
 # 5. Vite dev server (optional at this point).
 if curl -s -m 5 -o /dev/null "$ORIGIN"; then ok "React dev server is up at $ORIGIN"

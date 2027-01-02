@@ -212,10 +212,11 @@ def _work(gray, long_side: int = 1600):
 
 
 def ink_mask(gray):
-    """Ink as 1, paper as 0 (Otsu on a lightly median-filtered copy, so speckle does not count as ink)."""
+    """Ink as 1, paper as 0 (Otsu on a lightly median-filtered copy, so speckle does not count as ink).
+    The threshold itself is ink, as in OpenCV: on a pure black-and-white scan it is 0, the level of the ink."""
     smooth = cv2.medianBlur(gray, 3)
     t, _ = cv2.threshold(smooth, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return (smooth < t).astype(np.uint8)
+    return (smooth <= t).astype(np.uint8)
 
 
 def contrast_levels(gray) -> tuple[float, float]:
@@ -228,7 +229,7 @@ def noise_levels(gray) -> tuple[float, float]:
     has none, even when downscaled). Sigma: Immerkaer's method, taking the median of the response so that text edges
     (a small share of pixels) do not inflate it."""
     t, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    areas = _components((gray < t).astype(np.uint8))[:, 4]
+    areas = _components((gray <= t).astype(np.uint8))[:, 4]
     speck = float(np.count_nonzero(areas <= 2)) / gray.size
     kernel = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float32)
     response = np.abs(cv2.filter2D(gray.astype(np.float32), -1, kernel))

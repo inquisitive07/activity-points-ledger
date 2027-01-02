@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Restore a backup made by ./backup.sh.
-#   ./restore.sh <backup folder> real|demo              into a NEW database and a NEW file store, to look at or test
-#   ./restore.sh <backup folder> real|demo --replace    over the environment itself, after a fresh backup and after you
+#   ./restore.sh <backup folder> main|real|demo         into a NEW database and a NEW file store, to look at or test
+#   ./restore.sh <backup folder> main|real|demo --replace  over the environment itself, after a fresh backup and after you
 #                                                       type its name. Everything saved since that backup is lost.
 set -euo pipefail
 usage() { sed -n '2,5p' "$0" >&2; exit 1; }
 [ $# -ge 2 ] && [ $# -le 3 ] || usage
 FROM=$(cd "$1" 2>/dev/null && pwd) || { echo "ERROR: no such folder: $1" >&2; exit 1; }
 NAME=$2; MODE=${3:-}
-case "$NAME" in real) DATABASE=vtu_ledger_real; VOLUME=storage_real ;; demo) DATABASE=vtu_ledger_frontend; VOLUME=storage_frontend ;; *) usage ;; esac
+case "$NAME" in main) DATABASE=vtu_ledger_main; VOLUME=storage_main ;; real) DATABASE=vtu_ledger_real; VOLUME=storage_real ;; demo) DATABASE=vtu_ledger_frontend; VOLUME=storage_frontend ;; *) usage ;; esac
 [ -z "$MODE" ] || [ "$MODE" = --replace ] || usage
 cd "$(dirname "$0")"
 [ -f "$FROM/$NAME.dump" ] && [ -f "$FROM/$NAME-files.tar" ] || { echo "ERROR: $FROM has no '$NAME' backup" >&2; exit 1; }
@@ -49,4 +49,4 @@ COMMIT;
 SQL
 docker run --rm -v "$NEW_VOLUME:/from:ro" -v "vtu-backend_$VOLUME:/files" postgres:16-alpine cp -a /from/. /files/
 docker volume rm "$NEW_VOLUME" >/dev/null
-echo "Done. The previous database is kept as replaced_${NAME}_$STAMP. Run ./start.sh to open the $NAME environment."
+echo "Done. The previous database is kept as replaced_${NAME}_$STAMP. ./start.sh opens vtu_ledger_main only."

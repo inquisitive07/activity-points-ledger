@@ -1,4 +1,4 @@
-import { choose, DEAN, dialog, expect, HOD, LEAD, signIn, signOut, STUDENT, test } from './helpers.js';
+import { choose, DEAN, dialog, expect, HOD, LEAD, noSampleLogins, PASSWORD, signIn, signOut, STUDENT, test } from './helpers.js';
 
 const KARTHIK = '1RV23EI419';
 const PAGES = {
@@ -8,9 +8,34 @@ const PAGES = {
   [DEAN]: ['/dean', '/dean/ocr', '/dean/claims', '/dean/students', '/dean/events', '/dean/clubs', '/dean/accounts', '/dean/audit'],
 };
 
-test('the demo is marked, and wrong passwords are refused', async ({ page }) => {
+test('sample logins stay behind a button, and fill in the form', async ({ page }) => {
   await page.goto('/login');
-  await expect(page.getByRole('note')).toContainText('Demo data');
+  const button = page.getByRole('button', { name: 'Sample logins' });
+  await expect(button).toBeVisible();
+  await expect(page.getByText('Made-up Student')).toHaveCount(0);
+  await button.click();
+  await page.getByRole('dialog').getByRole('button', { name: /Made-up Student/ }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByLabel('Email, USN or admission number')).toHaveValue(STUDENT);
+  await expect(page.getByLabel('Password', { exact: true })).toHaveValue(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForURL('**/student');
+});
+
+test('there is no sample logins button without the list, or with the real data', async ({ page }) => {
+  await noSampleLogins(page);
+  await page.goto('/login');
+  await page.waitForLoadState('networkidle');
+  await expect(page.getByRole('button', { name: 'Sample logins' })).toHaveCount(0);
+  await page.unroute('**/src/dev/sample-logins.local.json');
+  await page.route('**/health', (route) => route.fulfill({ json: { status: 'ok', environment: 'real' } }));
+  await page.reload();
+  await page.waitForLoadState('networkidle');
+  await expect(page.getByRole('button', { name: 'Sample logins' })).toHaveCount(0);
+});
+
+test('wrong passwords are refused', async ({ page }) => {
+  await page.goto('/login');
   await page.getByLabel('Email, USN or admission number').fill(DEAN);
   await page.getByLabel('Password', { exact: true }).fill('wrong password');
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
@@ -26,6 +51,7 @@ for (const [who, paths] of Object.entries(PAGES)) {
       await expect(page.locator('h1')).toBeVisible();
       await page.waitForLoadState('networkidle');
       await expect(page.getByText('Could not load this page')).toHaveCount(0);
+      await expect(page.getByText(/demo/i)).toHaveCount(0);
       expect(new URL(page.url()).pathname).toBe(path);
     }
     if (who !== DEAN) {

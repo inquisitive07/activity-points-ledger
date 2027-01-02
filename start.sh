@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Start the whole project: database, API and website. Safe to run as often as you like; it never deletes data.
-#   ./start.sh            the REAL data, then open http://localhost:5173 (Ctrl+C stops the website only)
-#   ./start.sh --demo     the demo data instead, for trying things out (its own database and files)
+#   ./start.sh            then open http://localhost:5173 (Ctrl+C stops the website only)
 #   ./start.sh --build    also rebuild the API image (after changing requirements*.txt or the Dockerfile)
 #   ./stop.sh             stop everything, keeping all data
+#   ./reset_data.sh       back to the starting data, after a backup
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$PWD
 say()  { printf '\n==> %s\n' "$1"; }
 die()  { printf '\nERROR: %s\n' "$1" >&2; exit 1; }
-ENVIRONMENT=real; BUILD=
+BUILD=
 for option in "$@"; do
-  case "$option" in --demo) ENVIRONMENT=demo ;; --build) BUILD=1 ;; *) die "unknown option '$option' (only --demo and --build)" ;; esac
+  case "$option" in --build) BUILD=1 ;; *) die "unknown option '$option' (only --build)" ;; esac
 done
 
 command -v docker >/dev/null || die "Docker is not installed. Get Docker Desktop from https://www.docker.com"
@@ -38,11 +38,10 @@ new_env() {                                       # template -> private env file
   (umask 077; cat "$1" > "$2"); put "$2" JWT_SECRET "$(openssl rand -hex 32)"; echo "created $2"
 }
 new_env vtu-backend/.env.example vtu-backend/.env
-new_env vtu-backend/.env.frontend.example vtu-backend/.env.frontend
-new_env vtu-backend/.env.frontend.example vtu-backend/.env.real
-put vtu-backend/.env.frontend APP_ENVIRONMENT demo
-put vtu-backend/.env.real APP_ENVIRONMENT real
-chmod 600 vtu-backend/.env vtu-backend/.env.frontend vtu-backend/.env.real
+MAIN=vtu-backend/.env.main
+new_env vtu-backend/.env.main.example $MAIN
+chmod 600 vtu-backend/.env $MAIN
+[ -n "$(value $MAIN SAMPLE_PASSWORD)" ] || { put $MAIN SAMPLE_PASSWORD "$(openssl rand -hex 6)"; echo "new password for the sample logins (in $MAIN)"; }
 [ -n "$(value vtu-backend/.env DB_PASSWORD)" ] || { put vtu-backend/.env DB_PASSWORD "$(openssl rand -hex 24)"; echo "new database password"; }
 OWNER="postgresql+psycopg://vtu:$(value vtu-backend/.env DB_PASSWORD)@db:5432"
 put vtu-backend/.env DATABASE_URL "$OWNER/vtu_ledger"
@@ -54,12 +53,10 @@ app_env() {                                       # app_env FILE ACCOUNT DATABAS
   put "$1" DATABASE_URL "postgresql+psycopg://$2:$(openssl rand -hex 24)@db:5432/$3"
   put "$1" MIGRATION_DATABASE_URL "$OWNER/$3"
 }
-app_env vtu-backend/.env.frontend ledger_demo vtu_ledger_frontend
-app_env vtu-backend/.env.real ledger_app vtu_ledger_real
-if [ $ENVIRONMENT = real ]; then DATABASE=vtu_ledger_real; export API_ENV_FILE=.env.real API_STORAGE=storage_real
-else DATABASE=vtu_ledger_frontend; export API_ENV_FILE=.env.frontend API_STORAGE=storage_frontend; fi
+DATABASE=vtu_ledger_main
+app_env $MAIN ledger_main $DATABASE
 [ -f vtu-ledger/.env ] || { cp vtu-ledger/.env.example vtu-ledger/.env; echo "created vtu-ledger/.env"; }
-echo "ok: $ENVIRONMENT data ($DATABASE)"
+echo "ok: $DATABASE"
 
 cd vtu-backend
 COMPOSE="docker compose -f docker-compose.yml -f docker-compose.frontend.yml"
@@ -84,20 +81,11 @@ printf 'waiting for http://localhost:8002/health'
 for _ in $(seq 90); do curl -fs -m 5 -o /dev/null http://localhost:8002/health && break; printf '.'; sleep 2; done; echo
 curl -fs -m 5 -o /dev/null http://localhost:8002/health || {
   $COMPOSE logs --tail 40 api-frontend; die "The API did not become healthy. Its last log lines are above."; }
-if [ $ENVIRONMENT = demo ]; then
-  $COMPOSE exec -T api-frontend python scripts/seed_frontend.py    # demo data, only into an empty database
-else
-  $COMPOSE exec -T api-frontend python scripts/new_real_database.py --apply      # students and clubs, only into an empty database
-  if [ "$(psql -d "$DATABASE" -Atc "SELECT count(*) FROM user_account WHERE role = 'DEAN' AND account_status = 'ACTIVE'")" = 0 ]; then
-    if [ -t 0 ]; then
-      say "The Dean's login (nobody can sign in before this)"
-      $COMPOSE exec api-frontend python scripts/create_dean.py || die "No Dean login was created. Run ./start.sh again when you are ready."
-    else
-      echo "NOTE: there is no Dean login yet. Run ./start.sh in a terminal to choose the Dean's email and password."
-    fi
-  fi
-fi
-./scripts/check_demo_env.sh "$DATABASE" || die "The checks above failed."
+$COMPOSE exec -T api-frontend python scripts/seed_main.py              # students, clubs, activity: only into an empty database
+LOGINS="$ROOT/vtu-ledger/src/dev/sample-logins.local.json"             # names real students: private and git-ignored
+mkdir -p "$(dirname "$LOGINS")"
+(umask 077; $COMPOSE exec -T api-frontend python scripts/seed_main.py --logins > "$LOGINS.tmp") && mv "$LOGINS.tmp" "$LOGINS"
+./scripts/check_env.sh "$DATABASE" || die "The checks above failed."
 
 say "Website"
 cd "$ROOT/vtu-ledger"

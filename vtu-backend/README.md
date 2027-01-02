@@ -11,28 +11,43 @@ Uploaded files use private local storage (a Docker volume); S3-compatible object
 
 Port 5432 on the Mac is a separate Homebrew PostgreSQL server; it is not this project's database.
 
-Volumes: `pgdata` (database files), `storage_real` and `storage_frontend` (uploaded files), `paddle_models` (OCR model cache).
+Volumes: `pgdata` (database files), `storage_main` (uploaded files), `paddle_models` (OCR model cache), and the earlier
+`storage_real` and `storage_frontend`, which are kept but not used.
 `docker compose stop` / `down` keep volumes; only `docker compose down -v` deletes them.
 
 ## Run
 From the repository root:
 
-    ./start.sh            the REAL data (vtu_ledger_real); the first time it asks for the Dean's email and password
-    ./start.sh --demo     the demo data (vtu_ledger_frontend), marked by a banner on every page
+    ./start.sh            start everything, then open http://localhost:5173
     ./start.sh --build    also rebuild the image, after changing requirements*.txt or the Dockerfile
     ./stop.sh             stop everything; data is kept
+    ./reset_data.sh       back to the starting data: makes a backup, asks for the database name, rebuilds only vtu_ledger_main
 
-It is safe to repeat. One environment runs at a time; to switch, run `start.sh` again and sign in again.
+`start.sh` is safe to repeat. It uses the database `vtu_ledger_main`, the file volume `storage_main`, the API account
+`ledger_main` and the git-ignored settings `.env.main`. The earlier databases `vtu_ledger_real` and `vtu_ledger_frontend`
+are not changed: the setup only reads the student roll from `vtu_ledger_frontend`.
 
-| | Real | Demo |
-|---|---|---|
-| Database | `vtu_ledger_real` | `vtu_ledger_frontend` |
-| Uploaded files (volume) | `storage_real` | `storage_frontend` |
-| Settings, created by `start.sh`, git-ignored | `.env.real` | `.env.frontend` |
-| API's database account | `ledger_app` | `ledger_demo` |
+**Starting data.** `scripts/seed_main.py` fills the empty database once with the real students and clubs and a limited
+amount of sample activity, made through the application's own services. **Sample points next to real names are not real
+records:** never use this database as the official record, and do not share screenshots, exports or recordings of it.
+Two settings in `.env.main` are read at that moment: `SAMPLE_PASSWORD` (the password of the sample logins) and
+`RESERVED_USNS` (students who get a login but no points, claims or documents, for genuine uploads).
 
-`scripts/new_real_database.py` fills the real database once: departments, point targets, clubs and the real students
-from the demo database. It copies no event, award, OCR list, document or login.
+**Sample logins.** `start.sh` writes them to `vtu-ledger/src/dev/sample-logins.local.json` (git-ignored). The login page
+offers them behind the **Sample logins** button only when that file exists and `APP_ENVIRONMENT=presentation`.
+
+**Which awards are genuine?** Sample audit entries carry `"origin": "initial_setup"`, sample lists carry it in
+`ocr_batch.extracted_metadata`, and sample files are stored under `seed/main/`. This read-only query lists the awards
+made since the setup:
+
+    docker exec vtu-backend-db-1 psql -U vtu -d vtu_ledger_main -c "
+      SELECT l.ledger_id, l.usn, e.event_name, l.points_awarded, l.source_type, l.status, l.approved_at
+      FROM point_ledger l JOIN event e USING (event_id)
+      LEFT JOIN ocr_batch b ON b.ocr_batch_id = l.source_ocr_batch_id
+      WHERE NOT CASE WHEN l.source_ocr_batch_id IS NOT NULL THEN coalesce(b.extracted_metadata->>'origin', '') = 'initial_setup'
+        ELSE EXISTS (SELECT 1 FROM audit_log a WHERE a.entity_type = 'point_request' AND a.entity_id = l.source_request_id
+                     AND a.action = 'REQUEST_APPROVED' AND a.new_values->>'origin' = 'initial_setup') END
+      ORDER BY l.ledger_id"
 
 **Database accounts.** Migrations use the owner `vtu`. The API uses a limited account (`scripts/db_roles.py`, applied at
 every start) that cannot delete rows, change the schema, change `audit_log` or open another database. Passwords are random
@@ -45,19 +60,18 @@ once, and must be changed at the first sign-in. To choose a new password for the
 
 ## Backups
     ./backup.sh                                  every database with its uploaded files, into ../activity-points-ledger-backups/
-    ./restore.sh <backup folder> real            into a NEW database and volume beside the current ones, to look at
-    ./restore.sh <backup folder> real --replace  use the backup; asks you to type the database name, keeps the old database
+    ./restore.sh <backup folder> main            into a NEW database and volume beside the current ones, to look at
+    ./restore.sh <backup folder> main --replace  use the backup; asks you to type the database name, keeps the old database
+(`real` and `demo` instead of `main` name the earlier databases.)
 
 Copy backups to another disk too: a folder on the same Mac does not survive losing the Mac. They contain student data.
 
-### Demo accounts — DEMO DATABASE ONLY
-Created by `scripts/seed.py`. They do not exist in the real database. Every account uses the password **`vtu@123`** (stored
-only as a bcrypt hash, with a separate salt per account). Never seed these accounts into a shared or production
-database. The `@vtu.edu.in` login emails (and the students' contact emails) are fictional development/demo
-values; they are kept unchanged because the append-only audit history references the login emails.
+### Accounts of the automated tests
+Created by `scripts/seed.py` in throw-away databases. The people are fictional, and so are the `@vtu.edu.in` emails. They
+share one development password, set in that script; never run it on a shared or production database.
 
-Demo USNs are fictional and follow the RVCE format `1RV` + joining year (YY) + department code (DD) + serial (NNN),
-e.g. `1RV24IS063`.
+Their USNs are fictional and follow the RVCE format `1RV` + joining year (YY) + department code (DD) + serial (NNN),
+e.g. `1RV22CS001`.
 
 | Email | Role | Linked to |
 |---|---|---|
@@ -121,11 +135,11 @@ Then as Dean in the app: approve the department mappings, preview the import CSV
 `api-frontend` container; dry run unless `--apply`): `scripts/import_preview.py` (counts only),
 `scripts/backfill_admission_numbers.py` (adds admission numbers to registered students),
 `scripts/fill_semesters.py --academic-year 2026 --term odd` (fills blank semesters from the admission year; an assumption),
-`scripts/demo_student_accounts.py` (demo logins for one admission year).
+`scripts/demo_student_accounts.py` (logins for one admission year, in a development database).
 
 ## Clubs
 `app/data/clubs.json` is the reviewable list. `scripts/import_clubs.py --database vtu_ledger_frontend` shows what would
-change; `--apply` writes it. The demo clubs are renamed in place, so their events, awards and logins stay. New clubs have
+change; `--apply` writes it. The seeded clubs are renamed in place, so their events, awards and logins stay. New clubs have
 no login until a Club Lead account is made for them.
 
 ## Reports
@@ -212,7 +226,7 @@ Full frontend-facing reference: **`API_INTEGRATION.md`** (auth flow, errors, end
   run that finishes late is discarded, so recovery cannot duplicate records or awards.
 
 ## Checks
-    ./scripts/check_demo_env.sh vtu_ledger_real       read-only: API, schema, CORS (start.sh runs it)
+    ./scripts/check_env.sh                            read-only: API, schema, CORS (start.sh runs it)
     python3 scripts/check_private_data.py             no student data in Git; run before every commit
     python -m pytest -q -m "not ocr_engine"           server tests (requirements.txt + requirements-test.txt), own database
     cd ../vtu-ledger && npm run lint && npm run test:e2e      website, on a throw-away database

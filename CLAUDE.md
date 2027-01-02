@@ -2480,9 +2480,24 @@ they never define `INACTIVE` at all.
     `PENDING_DEAN` instead of `PENDING_CLUB`.
 -   PaddleOCR without PP-Structure is accepted; `app/ocr/table.py` rebuilds
     the tables. This replaces PP-Structure in sections 2, 9 and 17.2.
--   Real data is in `vtu_ledger_real` and demo data in
-    `vtu_ledger_frontend`, each with its own files, JWT secret and limited
-    database account. The old `vtu_ledger` database is kept but not used.
+-   Replaced 2027-01-02 by "One presentation version" below: real data in
+    `vtu_ledger_real`, demo data in `vtu_ledger_frontend`. Both databases and
+    the old `vtu_ledger` are kept unchanged, but the website does not use them.
+
+**One presentation version (approved 2027-01-02)**
+
+-   The website uses one database, `vtu_ledger_main`, with its own files,
+    settings (`.env.main`), JWT secret and limited database account.
+-   `scripts/seed_main.py` fills it once: the real students and clubs, and
+    limited sample activity created through the application's own services.
+    Genuine lists and certificates then go through the normal workflows.
+-   No page mentions sample data. Internally it is marked: audit entries and
+    OCR batches with `origin = initial_setup`, files under `seed/main/`.
+-   This database is not the official record; `vtu_ledger_real` is kept for
+    that. Sample logins, their password and the reserved students' USNs stay
+    in git-ignored files.
+-   `reset_data.sh` makes a backup and rebuilds only `vtu_ledger_main` and
+    its files.
 
 **Clubs (approved 2026-12-26)**
 

@@ -1,4 +1,4 @@
-"""The API for the browser tests (vtu-ledger/e2e): a throw-away database with the fictional demo data, a temporary file
+"""The API for the browser tests (vtu-ledger/e2e): a throw-away database with fictional data, a temporary file
 store, and a stand-in for the OCR engine that returns one fixed list through the real table parser. Started by Playwright:
 
     python tests/e2e_server.py            # port 8010; the database vtu_e2e_test is dropped and created again
@@ -24,7 +24,8 @@ def _password() -> str:
 
 os.environ.update(DATABASE_URL=f"postgresql+psycopg://vtu:{_password()}@localhost:5433/vtu_e2e_test",
                   MIGRATION_DATABASE_URL="", JWT_SECRET=secrets.token_hex(32),
-                  STORAGE_DIR=tempfile.mkdtemp(prefix="vtu-e2e-storage-"), CORS_ORIGINS="http://localhost:5175")
+                  STORAGE_DIR=tempfile.mkdtemp(prefix="vtu-e2e-storage-"), CORS_ORIGINS="http://localhost:5175",
+                  APP_ENVIRONMENT="presentation")
 
 import psycopg  # noqa: E402
 import uvicorn  # noqa: E402

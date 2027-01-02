@@ -1,4 +1,4 @@
-"""Sign-in by USN for student accounts, the demo login examples for each role, and the development-only demo student
+"""Sign-in by USN for student accounts, one seeded login for each role, and the development-only demo student
 accounts (app/services/demo_accounts.py).
 
 Uses the seeded fictional accounts (password vtu@123, from scripts/seed.py) and SYNTHETIC students (department letters
@@ -18,7 +18,7 @@ def login(client, identifier, password=PW):
     return client.post("/auth/login", json={"email": identifier, "password": password})
 
 
-# --- one working example per role (the demo login panel) ------------------------------------------------------------
+# --- one working login per role ------------------------------------------------------------
 
 @pytest.mark.parametrize("identifier, role, email", [
     ("1RV22CS001", "STUDENT", STUDENT),           # students: USN + the shared development password
@@ -26,25 +26,13 @@ def login(client, identifier, password=PW):
     (HOD_CS, "HOD", HOD_CS),
     (DEAN, "DEAN", DEAN),
 ])
-def test_each_demo_example_signs_in(client, identifier, role, email):
+def test_each_role_signs_in(client, identifier, role, email):
     r = login(client, identifier)
     assert r.status_code == 200, r.text
     user = r.json()["user"]
     assert (user["role"], user["email"]) == (role, email)
     me = client.get("/auth/me", headers={"Authorization": f"Bearer {r.json()['access_token']}"})
     assert me.status_code == 200 and me.json()["role"] == role
-
-
-def test_the_demo_panel_examples_match_the_seeded_accounts():
-    """vtu-ledger/src/dev/demoAccounts.js must show identifiers that really exist (checked as text, no JS runtime)."""
-    from pathlib import Path
-    path = Path(__file__).resolve().parents[2] / "vtu-ledger" / "src" / "dev" / "demoAccounts.js"
-    if not path.is_file():
-        pytest.skip("the frontend is not mounted here (inside the API container); run this test from the repository")
-    js = path.read_text()
-    for identifier in ("1RV22CS001", ROBOTICS, HOD_CS, DEAN):
-        assert f"'{identifier}'" in js
-    assert f"DEMO_PASSWORD = '{PW}'" in js
 
 
 # --- USN sign-in ---------------------------------------------------------------------------------------------------

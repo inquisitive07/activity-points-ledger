@@ -4,6 +4,8 @@ Background: the frontend API's database was one migration behind the code, so GE
 That 500 left Starlette without CORS headers, the browser hid it, and the HOD dashboard said "Cannot reach the
 server" while /health still answered "ok". Runs in the `db` fixture's transaction (nothing persists).
 """
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import ProgrammingError
@@ -76,3 +78,19 @@ def test_errors_already_handled_keep_their_status(client):
     """The guard only catches what nothing else handled: a 401 is still a 401 with CORS headers."""
     r = client.get("/requests", headers={"Origin": VITE})
     assert r.status_code == 401 and r.headers["access-control-allow-origin"] == VITE
+
+
+@pytest.mark.parametrize("method, path, body", [
+    ("GET", "/requests/9223372036854775808", None),                         # beyond a 64-bit integer
+    ("GET", "/events?club_id=99999999999999999999", None),
+    ("GET", "/students?q=%00", None),                                       # a NUL character
+    ("POST", "/events", {"event_name": "a\u0000b", "event_date": "2026-12-01", "academic_year": "2026-27"}),
+    ("POST", "/events", {"event_name": "a\ud800b", "event_date": "2026-12-01", "academic_year": "2026-27"}),
+])
+def test_a_value_the_database_cannot_hold_is_refused_not_a_server_error(client, db, method, path, body):
+    """`client` raises on a 500, so this also proves nothing is re-raised. Nothing is written."""
+    token = client.post("/auth/login", json={"email": "dean@vtu.edu.in", "password": "vtu@123"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}", "Origin": VITE, "Content-Type": "application/json"}
+    r = client.request(method, path, headers=headers, content=json.dumps(body) if body else None)
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] and r.headers["access-control-allow-origin"] == VITE

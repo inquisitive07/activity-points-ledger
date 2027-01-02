@@ -1,15 +1,12 @@
-# The API the website uses (http://localhost:8002). Started by ../start.sh, which chooses the environment:
-#
-#   ./start.sh          real:  database vtu_ledger_real,     files storage_real,     settings .env.real
-#   ./start.sh --demo   demo:  database vtu_ledger_frontend, files storage_frontend, settings .env.frontend
-#
-# One of them runs at a time. Each has its own database account and JWT secret, so neither can open the other's data.
-# Without start.sh the variables are unset and Compose falls back to the demo, never to the real data.
+# The API the website uses (http://localhost:8002), started by ../start.sh: database vtu_ledger_main, files storage_main,
+# settings .env.main. Its database account cannot open any other database. The earlier databases (vtu_ledger_real,
+# vtu_ledger_frontend) and their volumes (storage_real, storage_frontend) are kept but not used here; being absent from
+# this file, they also cannot be removed by Compose.
 services:
   api-frontend:
     image: vtu-backend-api          # the image built for `api`; no separate build
     pull_policy: never
-    env_file: ${API_ENV_FILE:-.env.frontend}
+    env_file: .env.main
     environment:
       PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
       OCR_PRELOAD: "true"             # load the OCR models at startup, not with the first document
@@ -21,11 +18,10 @@ services:
       - ./alembic.ini:/srv/alembic.ini
       - ./alembic:/srv/alembic
       - ./scripts:/srv/scripts
-      - ${API_STORAGE:-storage_frontend}:/srv/storage     # uploaded files of this environment only
+      - storage_main:/srv/storage     # uploaded files (private)
       - paddle_models:/root/.paddlex      # shared OCR model cache (downloaded models, no user data)
     # migrations and account rights use the owner account; the API process is started without it
     command: sh -c "alembic upgrade head && python scripts/db_roles.py && exec env -u MIGRATION_DATABASE_URL uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
 volumes:
-  storage_real:
-  storage_frontend:
+  storage_main:

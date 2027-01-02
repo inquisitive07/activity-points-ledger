@@ -7,7 +7,7 @@ interactive OpenAPI reference is at `http://localhost:8002/docs` (JSON at `/open
 
 | | |
 |---|---|
-| Base URL | `http://localhost:8002` (`api-frontend`; real or demo data, see `README.md`). The React app uses this via `VITE_API_BASE_URL` |
+| Base URL | `http://localhost:8002` (`api-frontend`; database `vtu_ledger_main`, see `README.md`). The React app uses this via `VITE_API_BASE_URL` |
 | Format | JSON in and out, except uploads (`multipart/form-data`) and file downloads (the file's bytes) |
 | Points | Decimal **strings** with two places: `"10.00"`. Send numbers or strings; never use floats for totals |
 | Times | ISO 8601 UTC (`"2026-03-18T12:00:00Z"`); dates `"2026-03-18"`; times `"10:00:00"` |
@@ -24,7 +24,7 @@ interactive OpenAPI reference is at `http://localhost:8002/docs` (JSON at `/open
 ## 2. Authentication
 
 ```
-POST /auth/login     {"email": "student@vtu.edu.in", "password": "vtu@123"}     students: also a USN or admission number
+POST /auth/login     {"email": "student@vtu.edu.in", "password": "<password>"}     students: also a USN or admission number
 ```
 ```json
 {"access_token": "eyJhbGciOi...", "token_type": "bearer", "expires_in": 28800,
@@ -72,7 +72,7 @@ A request that fails **without any status** (`fetch` rejects; the client reports
 means the API is down or the browser blocked a response from an origin missing in `CORS_ORIGINS`. It is never a
 server error, which always arrives as a real status.
 
-`GET /health` (no token) answers 200 `{"status": "ok", "environment": "real"|"demo", "database_revision", "expected_revision", "up_to_date": true}`
+`GET /health` (no token) answers 200 `{"status": "ok", "environment": "presentation"|"real", "database_revision", "expected_revision", "up_to_date": true}`
 only when the database answers **and** is migrated to the revision the code expects; otherwise 503
 `{"status": "schema_out_of_date", ...}` with a `detail` naming both revisions (apply `alembic upgrade head`).
 

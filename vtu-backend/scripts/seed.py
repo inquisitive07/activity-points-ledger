@@ -21,11 +21,11 @@ from app.models import (AuditLog, Club, Department, Document, Event, OcrBatch, O
                         UserAccount)
 from app.security import hash_password
 
-PASSWORD = "vtu@123"   # demo-only, documented in README.md
+PASSWORD = "vtu@123"   # fictional accounts of the automated tests only
 DEAN = "dean@vtu.edu.in"
 
 # RVCE department codes provided for the demo. Fictional demo USNs follow 1RV + joining year (YY) + department
-# code (DD) + serial (NNN), e.g. 1RV24IS063.
+# code (DD) + serial (NNN), e.g. 1RV22CS001.
 DEPARTMENTS = [("IS", "Information Science and Engineering"), ("CS", "Computer Science and Engineering"),
                ("CY", "Computer Science and Engineering – Cyber Security"),
                ("CD", "Computer Science and Engineering – Data Science"),

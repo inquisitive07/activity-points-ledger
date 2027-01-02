@@ -5,7 +5,6 @@ import Layout from './components/Layout.jsx';
 import { Loading } from './components/ui.jsx';
 import Login from './pages/Login.jsx';
 import ChangePassword from './pages/ChangePassword.jsx';
-import { useEnvironment } from './hooks/useEnvironment.js';
 import { HOME } from './nav.js';
 
 // Each role's pages are separate files, fetched when first opened: a student never downloads the Dean's pages.
@@ -41,16 +40,7 @@ function Guard({ role, children }) {
   return <Layout><Suspense fallback={<div className="mx-auto max-w-7xl px-4 py-6 md:px-6 lg:px-8"><Loading label="Loading the page…" /></div>}>{children}</Suspense></Layout>;
 }
 
-/** Always visible in the demo, so nobody mistakes its data for the real one. */
-const DemoBanner = () => (useEnvironment() === 'demo' ? (
-  <div role="note" className="bg-warn px-4 py-1 text-center text-xs font-medium text-white">Demo data. Nothing you do here affects the real records.</div>
-) : null);
-
 export default function App() {
-  return <><DemoBanner /><Pages /></>;
-}
-
-function Pages() {
   const { user, ready } = useAuth();
   if (!ready) return <Loading label="Restoring your session…" spinner />;
   const home = homeOf(user);

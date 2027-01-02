@@ -29,6 +29,7 @@ def test_accepts_only_the_docker_test_database(url):
     (f"{PG}localhost:5433/vtu_ledger", "the app database"),
     (f"{PG}db:5432/vtu_ledger", "the app database inside Compose"),
     (f"{PG}db:5432/vtu_ledger_frontend", "the frontend integration database"),
+    (f"{PG}db:5432/vtu_ledger_main", "the presentation database"),
     (f"{PG}localhost:5433/postgres", "maintenance database"),
     (f"{PG}localhost:5433/template1", "template database"),
     (f"{PG}localhost:5433/vtu_ledger_testing", "does not end in _test"),

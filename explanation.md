@@ -100,11 +100,11 @@ A plpgsql function `audit_log_immutable()` and a `BEFORE UPDATE OR DELETE` trigg
 - `api` — built from the `Dockerfile` for the machine's own architecture (PaddlePaddle 3.2.2 has a Linux ARM wheel, so it runs natively on Apple Silicon), used to build the image. Its own port 8001 and database are no longer used.
 - Volumes: `pgdata`, `storage` (uploads), `paddle_models` (OCR model cache).
 
-`docker-compose.frontend.yml` adds `api-frontend` on port **8002**, the API the website uses. `./start.sh` starts it on the **real** data (`vtu_ledger_real`, volume `storage_real`, `.env.real`) and `./start.sh --demo` on the **demo** data (`vtu_ledger_frontend`, `storage_frontend`, `.env.frontend`). Each has its own JWT secret and its own limited database account. `scripts/new_real_database.py` fills the real database once; `scripts/seed_frontend.py` seeds only an empty demo database. `backup.sh` and `restore.sh` cover databases and files.
+`docker-compose.frontend.yml` adds `api-frontend` on port **8002**, the API the website uses. `./start.sh` starts it on `vtu_ledger_main` (volume `storage_main`, settings `.env.main`), with its own JWT secret and limited database account. `scripts/seed_main.py` fills that database once: the real students and clubs, and limited sample activity made through the application's own services and marked internally. `reset_data.sh` returns it to that state after a backup. The earlier databases `vtu_ledger_real` and `vtu_ledger_frontend` are kept unchanged. `backup.sh` and `restore.sh` cover databases and files.
 
 ### 3.5 Seed data
 
-`scripts/seed.py` is idempotent (each row is looked up by natural key and inserted only if missing; one transaction). It loads 9 departments, the 100/75 requirements, students, clubs, events, 13 demo accounts (password `vtu@123`, bcrypt-hashed with per-account salts, **local demo only**), requests, awards, documents (real small PDFs written to storage with computed hashes), an OCR batch and audit rows. `scripts/rvce_correction.py` converts older seeded data to RVCE-style USNs (dry-run by default).
+`scripts/seed.py` is idempotent (each row is looked up by natural key and inserted only if missing; one transaction). It loads 9 departments, the 100/75 requirements, students, clubs, events, 13 fictional accounts (bcrypt-hashed with per-account salts, **automated tests only**), requests, awards, documents (real small PDFs written to storage with computed hashes), an OCR batch and audit rows. `scripts/rvce_correction.py` converts older seeded data to RVCE-style USNs (dry-run by default).
 
 ---
 
@@ -330,7 +330,7 @@ CORS allows only the configured exact origins (a wildcard is refused at startup)
 
 The OCR review is the largest screen; `DeanOcr.jsx` only puts together the parts in `components/ocr/`. It displays the backend's issue codes, marks which issues block confirmation versus warn (display only; the backend decides), and never decides what may be awarded.
 
-In the demo environment the login page offers a quick-select of demo accounts, and every page shows a banner. The Dean imports students from a CSV on the Students page (preview, then confirm).
+In the presentation environment the login page has a **Sample logins** button, which opens a list and fills in the form. The Dean imports students from a CSV on the Students page (preview, then confirm).
 
 ---
 

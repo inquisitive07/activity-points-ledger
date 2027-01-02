@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Back up the database AND the uploaded files of every environment that exists (real and demo). Changes nothing.
+# Back up the database AND the uploaded files of every environment that exists (main, and the earlier real and demo). Changes nothing.
 #   ./backup.sh             -> ../activity-points-ledger-backups/<date-time>/
 #   ./backup.sh /some/dir   -> /some/dir/<date-time>/      (for example an external disk)
 # The backup contains student data: it is readable by you only. Keep it out of Git and off shared drives.
@@ -18,7 +18,7 @@ umask 077
 mkdir "$DEST"
 fail() { echo "ERROR: $1. This backup is NOT complete: $DEST" >&2; exit 1; }
 
-for env in "real vtu_ledger_real storage_real" "demo vtu_ledger_frontend storage_frontend"; do
+for env in "main vtu_ledger_main storage_main" "real vtu_ledger_real storage_real" "demo vtu_ledger_frontend storage_frontend"; do
   read -r name database volume <<< "$env"
   [ "$(db psql -U vtu -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname = '$database'")" = 1 ] || continue
   # Database first, then files: files are only ever added, so every file the database names is in the archive.
